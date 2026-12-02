@@ -9,11 +9,17 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import shutil
+import ssl
 import subprocess
 import sys
 from typing import Callable
 import urllib.request
 import zipfile
+
+try:
+    import certifi
+except ImportError:  # pragma: no cover
+    certifi = None  # type: ignore[assignment]
 
 from app.config import APP_VERSION, DATA_DIR, get_app_root
 from app.database import DatabaseManager
@@ -257,9 +263,17 @@ def inspect_update_folder(folder_path: Path | str) -> UpdateManifest:
     )
 
 
+def _get_ssl_context() -> ssl.SSLContext:
+    """Use Windows system CA store augmented with certifi CA roots for maximum compatibility."""
+    ctx = ssl.create_default_context()
+    if certifi is not None:
+        ctx.load_verify_locations(cafile=certifi.where())
+    return ctx
+
+
 def check_online_update(
     manifest_url: str,
-    timeout: float = 15.0,
+    timeout: float = 25.0,
     token: str = "",
 ) -> UpdateManifest:
     """Fetch update metadata from a JSON manifest URL, GitHub Release API, or direct ZIP URL."""
@@ -285,7 +299,7 @@ def check_online_update(
         headers["Authorization"] = f"Bearer {token.strip()}"
 
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urllib.request.urlopen(req, timeout=timeout, context=_get_ssl_context()) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
 
     # GitHub Releases API format
@@ -343,7 +357,7 @@ def download_update_file(
     dest_path: Path | str,
     expected_sha256: str = "",
     progress_cb: Callable[[int, int], None] | None = None,
-    timeout: float = 30.0,
+    timeout: float = 60.0,
     token: str = "",
 ) -> Path:
     """Download an update ZIP from the internet and verify optional SHA-256."""
@@ -354,7 +368,7 @@ def download_update_file(
         headers["Authorization"] = f"Bearer {token.strip()}"
         headers["Accept"] = "application/octet-stream"
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp, dest.open("wb") as fh:
+    with urllib.request.urlopen(req, timeout=timeout, context=_get_ssl_context()) as resp, dest.open("wb") as fh:
         total = int(resp.headers.get("Content-Length") or 0)
         downloaded = 0
         while True:

@@ -272,3 +272,96 @@ def test_get_data_dir_fallback_when_app_root_readonly(
     data_dir = cfg.get_data_dir()
     assert data_dir == local_app / "SS Auto Spare Parts" / "store_data"
     assert data_dir.is_dir()
+
+
+def test_legacy_database_upgrade_preserves_parts_and_backfills_github_url(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+    from app.config import DEFAULT_SETTINGS
+
+    legacy_db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(legacy_db)
+    conn.executescript(
+        """
+        CREATE TABLE parts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            barcode TEXT UNIQUE,
+            part_number TEXT DEFAULT '',
+            name TEXT NOT NULL,
+            category TEXT DEFAULT 'General',
+            brand TEXT DEFAULT '',
+            vehicle_compatibility TEXT DEFAULT '',
+            rack_location TEXT DEFAULT '',
+            cost_price REAL NOT NULL DEFAULT 0.0,
+            selling_price REAL NOT NULL DEFAULT 0.0,
+            quantity INTEGER NOT NULL DEFAULT 0,
+            min_stock INTEGER NOT NULL DEFAULT 2,
+            notes TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE stock_movements (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            part_id INTEGER NOT NULL,
+            movement_type TEXT NOT NULL,
+            quantity_change INTEGER NOT NULL,
+            quantity_after INTEGER NOT NULL,
+            reference TEXT DEFAULT '',
+            note TEXT DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE invoices (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            invoice_number TEXT NOT NULL UNIQUE,
+            customer_name TEXT DEFAULT 'Walk-in Customer',
+            customer_phone TEXT DEFAULT '',
+            vehicle_info TEXT DEFAULT '',
+            subtotal REAL NOT NULL DEFAULT 0.0,
+            discount_amount REAL NOT NULL DEFAULT 0.0,
+            tax_percent REAL NOT NULL DEFAULT 0.0,
+            tax_amount REAL NOT NULL DEFAULT 0.0,
+            grand_total REAL NOT NULL DEFAULT 0.0,
+            payment_method TEXT DEFAULT 'Cash',
+            notes TEXT DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE invoice_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            invoice_id INTEGER NOT NULL,
+            part_id INTEGER,
+            barcode TEXT DEFAULT '',
+            part_number TEXT DEFAULT '',
+            part_name TEXT NOT NULL,
+            quantity INTEGER NOT NULL,
+            unit_price REAL NOT NULL,
+            discount_percent REAL NOT NULL DEFAULT 0.0,
+            line_total REAL NOT NULL
+        );
+        CREATE TABLE settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        INSERT INTO parts (
+            barcode, part_number, name, category, brand, vehicle_compatibility,
+            rack_location, cost_price, selling_price, quantity, min_stock, notes,
+            created_at, updated_at
+        ) VALUES (
+            'OLD-100', 'OEM-1', 'Clutch Cable', 'Clutch & Transmission', 'Minda',
+            'Alto', 'R-1', 120.0, 220.0, 14, 3, 'Existing item',
+            '2026-11-28 10:00:00', '2026-11-28 10:00:00'
+        );
+        INSERT INTO settings (key, value) VALUES ('store_name', 'SS AUTO SPARE PARTS');
+        INSERT INTO settings (key, value) VALUES ('update_manifest_url', '');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    upgraded = DatabaseManager(legacy_db)
+    part = upgraded.get_part_by_barcode("OLD-100")
+    assert part is not None
+    assert part.name == "Clutch Cable"
+    assert part.quantity == 14
+    assert part.cost_price == 120.0
+    assert upgraded.get_setting("update_manifest_url") == DEFAULT_SETTINGS["update_manifest_url"]

@@ -69,6 +69,7 @@ jobs:
             --icon "assets\app_icon.ico" `
             --add-data "assets;assets" `
             --collect-all zxingcpp `
+            --collect-data certifi `
             --exclude-module PySide6.QtWebEngineCore `
             --exclude-module PySide6.QtWebEngineWidgets `
             --exclude-module PySide6.QtWebEngineQuick `

@@ -105,7 +105,7 @@ def test_check_online_update_json_and_github_formats(monkeypatch: pytest.MonkeyP
     ).encode("utf-8")
     monkeypatch.setattr(
         "urllib.request.urlopen",
-        lambda req, timeout=15.0: FakeResp(custom_payload),
+        lambda req, timeout=15.0, **kwargs: FakeResp(custom_payload),
     )
     m1 = check_online_update("https://example.com/update_manifest.json")
     assert m1.version == "1.5.0"
@@ -129,7 +129,7 @@ def test_check_online_update_json_and_github_formats(monkeypatch: pytest.MonkeyP
 
     captured_headers: dict[str, str] = {}
 
-    def fake_open(req, timeout=15.0):
+    def fake_open(req, timeout=15.0, **kwargs):
         captured_headers.clear()
         captured_headers.update(dict(req.header_items()))
         return FakeResp(gh_payload)

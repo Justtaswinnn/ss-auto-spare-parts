@@ -162,6 +162,12 @@ class DatabaseManager:
                     "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                     (key, value),
                 )
+            default_manifest = DEFAULT_SETTINGS.get("update_manifest_url", "")
+            if default_manifest:
+                conn.execute(
+                    "UPDATE settings SET value = ? WHERE key = 'update_manifest_url' AND TRIM(value) = ''",
+                    (default_manifest,),
+                )
 
     @staticmethod
     def _now_iso() -> str:
