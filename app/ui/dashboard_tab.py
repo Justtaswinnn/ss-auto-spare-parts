@@ -29,6 +29,7 @@ class DashboardTab(QWidget):
     """Store overview page for SS AUTO SPARE PARTS."""
 
     password_configured = Signal()
+    profit_reset_completed = Signal()
 
     def __init__(self, db: DatabaseManager, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -306,6 +307,7 @@ class DashboardTab(QWidget):
             return
 
         self.refresh()
+        self.profit_reset_completed.emit()
         currency = self.db.get_setting("currency_symbol", "₹")
         QMessageBox.information(
             self,

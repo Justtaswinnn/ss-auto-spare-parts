@@ -4,7 +4,7 @@
 
 #define MyAppName "SS Auto Spare Parts"
 #define MyAppDisplayName "SS AUTO SPARE PARTS"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "SS AUTO SPARE PARTS"
 #define MyAppExeName "SS Auto Spare Parts.exe"
 #ifndef SourceDir
@@ -35,7 +35,7 @@ DisableProgramGroupPage=yes
 
 [Messages]
 WelcomeLabel1=Update {#MyAppDisplayName} to v{#MyAppVersion}
-WelcomeLabel2=This updater will upgrade {#MyAppDisplayName} on this PC to version {#MyAppVersion} (including GitHub auto-updates, A5 printing, multi-select, and UI redesign).%n%nAll of your existing spare parts, barcodes, stock counts, invoices, and store settings will be backed up automatically and preserved.%n%nPlease close SS Auto Spare Parts before continuing.
+WelcomeLabel2=This updater will upgrade {#MyAppDisplayName} on this PC to version {#MyAppVersion} (including Multi-PC Cloud Sync, GitHub auto-updates, A5 printing, multi-select, and UI redesign).%n%nAll of your existing spare parts, barcodes, stock counts, invoices, and store settings will be backed up automatically and preserved.%n%nPlease close SS Auto Spare Parts before continuing.
 SelectDirDesc=Choose the folder where {#MyAppName} is currently installed.
 SelectDirLabel3=Setup will update the existing software in the following folder without deleting your store_data database.
 

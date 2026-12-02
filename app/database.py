@@ -7,10 +7,18 @@ import hmac
 import os
 from pathlib import Path
 import shutil
+import socket
 import sqlite3
-from typing import Iterator
+from typing import Any, Iterator
+import uuid
 
-from app.config import BACKUP_DIR, DB_PATH, DEFAULT_SETTINGS
+from app.config import (
+    APP_VERSION,
+    BACKUP_DIR,
+    DB_PATH,
+    DEFAULT_SETTINGS,
+    SYNCABLE_STORE_SETTINGS_KEYS,
+)
 from app.models import (
     CartItem,
     Invoice,
@@ -135,6 +143,13 @@ class DatabaseManager:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS sync_tombstones (
+                    entity_type TEXT NOT NULL,
+                    sync_uuid TEXT NOT NULL,
+                    deleted_at TEXT NOT NULL,
+                    PRIMARY KEY (entity_type, sync_uuid)
+                );
                 """
             )
             cols = {
@@ -154,6 +169,32 @@ class DatabaseManager:
                     )
                     """
                 )
+            self._ensure_sync_columns(conn)
+
+    @staticmethod
+    def _new_sync_uuid() -> str:
+        return uuid.uuid4().hex
+
+    def _ensure_sync_columns(self, conn: sqlite3.Connection) -> None:
+        """Add and backfill stable sync_uuid columns for multi-PC synchronization."""
+        for table in ("parts", "stock_movements", "invoices", "profit_resets"):
+            existing_cols = {
+                row["name"]
+                for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            if "sync_uuid" not in existing_cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN sync_uuid TEXT DEFAULT ''")
+            missing = conn.execute(
+                f"SELECT id FROM {table} WHERE sync_uuid IS NULL OR TRIM(sync_uuid) = ''"
+            ).fetchall()
+            for row in missing:
+                conn.execute(
+                    f"UPDATE {table} SET sync_uuid = ? WHERE id = ?",
+                    (self._new_sync_uuid(), row["id"]),
+                )
+            conn.execute(
+                f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_sync_uuid ON {table}(sync_uuid)"
+            )
 
     def _seed_default_settings(self) -> None:
         with self._connect() as conn:
@@ -167,6 +208,15 @@ class DatabaseManager:
                 conn.execute(
                     "UPDATE settings SET value = ? WHERE key = 'update_manifest_url' AND TRIM(value) = ''",
                     (default_manifest,),
+                )
+            defaults_if_blank = {
+                "sync_device_id": self._new_sync_uuid()[:8].upper(),
+                "sync_device_name": (socket.gethostname() or "Store PC").strip(),
+            }
+            for key, fallback_val in defaults_if_blank.items():
+                conn.execute(
+                    "UPDATE settings SET value = ? WHERE key = ? AND TRIM(value) = ''",
+                    (fallback_val, key),
                 )
 
     @staticmethod
@@ -211,15 +261,44 @@ class DatabaseManager:
         return DEFAULT_SETTINGS.get(key, default)
 
     def update_settings(self, updates: dict[str, str]) -> None:
+        payload = {k: str(v) for k, v in updates.items()}
+        if (
+            any(k in SYNCABLE_STORE_SETTINGS_KEYS for k in payload)
+            and "store_settings_updated_at" not in payload
+        ):
+            payload["store_settings_updated_at"] = self._now_iso()
         with self._connect() as conn:
-            for key, value in updates.items():
+            for key, value in payload.items():
                 conn.execute(
                     """
                     INSERT INTO settings (key, value) VALUES (?, ?)
                     ON CONFLICT(key) DO UPDATE SET value = excluded.value
                     """,
-                    (key, str(value)),
+                    (key, value),
                 )
+
+    @staticmethod
+    def _record_tombstone(
+        conn: sqlite3.Connection,
+        entity_type: str,
+        sync_uuid: str,
+        deleted_at: str,
+    ) -> None:
+        cleaned = (sync_uuid or "").strip()
+        if not cleaned:
+            return
+        conn.execute(
+            """
+            INSERT INTO sync_tombstones (entity_type, sync_uuid, deleted_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(entity_type, sync_uuid) DO UPDATE SET
+                deleted_at = CASE
+                    WHEN excluded.deleted_at > sync_tombstones.deleted_at THEN excluded.deleted_at
+                    ELSE sync_tombstones.deleted_at
+                END
+            """,
+            (entity_type, cleaned, deleted_at),
+        )
 
     # ---- Parts CRUD ----
 
@@ -231,15 +310,16 @@ class DatabaseManager:
     def add_part(self, part: Part) -> int:
         now = self._now_iso()
         barcode_val = self._normalize_barcode(part.barcode)
+        part_uuid = self._new_sync_uuid()
         with self._connect() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO parts (
                     barcode, part_number, name, category, brand,
                     vehicle_compatibility, rack_location, cost_price,
-                    selling_price, quantity, min_stock, notes, created_at, updated_at
+                    selling_price, quantity, min_stock, notes, created_at, updated_at, sync_uuid
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     barcode_val,
@@ -256,6 +336,7 @@ class DatabaseManager:
                     part.notes.strip(),
                     now,
                     now,
+                    part_uuid,
                 ),
             )
             part_id = int(cursor.lastrowid)
@@ -264,11 +345,11 @@ class DatabaseManager:
                     """
                     INSERT INTO stock_movements (
                         part_id, movement_type, quantity_change, quantity_after,
-                        reference, note, created_at
+                        reference, note, created_at, sync_uuid
                     )
-                    VALUES (?, 'IN', ?, ?, 'INITIAL', 'Initial stock entry', ?)
+                    VALUES (?, 'IN', ?, ?, 'INITIAL', 'Initial stock entry', ?, ?)
                     """,
-                    (part_id, int(part.quantity), int(part.quantity), now),
+                    (part_id, int(part.quantity), int(part.quantity), now, self._new_sync_uuid()),
                 )
         return part_id
 
@@ -314,16 +395,20 @@ class DatabaseManager:
                     """
                     INSERT INTO stock_movements (
                         part_id, movement_type, quantity_change, quantity_after,
-                        reference, note, created_at
+                        reference, note, created_at, sync_uuid
                     )
-                    VALUES (?, 'ADJUST', ?, ?, 'MANUAL_EDIT', 'Stock edited via part details', ?)
+                    VALUES (?, 'ADJUST', ?, ?, 'MANUAL_EDIT', 'Stock edited via part details', ?, ?)
                     """,
-                    (part.id, delta, new_qty, now),
+                    (part.id, delta, new_qty, now, self._new_sync_uuid()),
                 )
 
     def delete_part(self, part_id: int) -> None:
+        now = self._now_iso()
         with self._connect() as conn:
+            row = conn.execute("SELECT sync_uuid FROM parts WHERE id = ?", (part_id,)).fetchone()
             conn.execute("DELETE FROM parts WHERE id = ?", (part_id,))
+            if row is not None:
+                self._record_tombstone(conn, "part", str(row["sync_uuid"] or ""), now)
 
     def delete_parts(self, part_ids: list[int]) -> int:
         """Delete multiple parts in a single transaction; returns count deleted."""
@@ -331,11 +416,18 @@ class DatabaseManager:
         if not unique_ids:
             return 0
         placeholders = ",".join("?" for _ in unique_ids)
+        now = self._now_iso()
         with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT sync_uuid FROM parts WHERE id IN ({placeholders})",
+                unique_ids,
+            ).fetchall()
             cursor = conn.execute(
                 f"DELETE FROM parts WHERE id IN ({placeholders})",
                 unique_ids,
             )
+            for row in rows:
+                self._record_tombstone(conn, "part", str(row["sync_uuid"] or ""), now)
             return int(cursor.rowcount)
 
     def get_part_by_id(self, part_id: int) -> Part | None:
@@ -436,11 +528,11 @@ class DatabaseManager:
                 """
                 INSERT INTO stock_movements (
                     part_id, movement_type, quantity_change, quantity_after,
-                    reference, note, created_at
+                    reference, note, created_at, sync_uuid
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (part_id, movement_type, int(delta), new_qty, reference, note, now),
+                (part_id, movement_type, int(delta), new_qty, reference, note, now, self._new_sync_uuid()),
             )
             updated = conn.execute("SELECT * FROM parts WHERE id = ?", (part_id,)).fetchone()
         return self._row_to_part(updated)
@@ -479,11 +571,11 @@ class DatabaseManager:
                     """
                     INSERT INTO stock_movements (
                         part_id, movement_type, quantity_change, quantity_after,
-                        reference, note, created_at
+                        reference, note, created_at, sync_uuid
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (pid, movement_type, int(delta), new_qty, reference, note, now),
+                    (pid, movement_type, int(delta), new_qty, reference, note, now, self._new_sync_uuid()),
                 )
                 refetched = conn.execute("SELECT * FROM parts WHERE id = ?", (pid,)).fetchone()
                 updated_parts.append(self._row_to_part(refetched))
@@ -496,7 +588,7 @@ class DatabaseManager:
                 SELECT m.*, p.name AS part_name, COALESCE(p.barcode, '') AS barcode
                 FROM stock_movements m
                 JOIN parts p ON p.id = m.part_id
-                ORDER BY m.id DESC
+                ORDER BY m.created_at DESC, m.id DESC
                 LIMIT ?
                 """,
                 (limit,),
@@ -577,9 +669,9 @@ class DatabaseManager:
                 INSERT INTO invoices (
                     invoice_number, customer_name, customer_phone, vehicle_info,
                     subtotal, discount_amount, tax_percent, tax_amount, grand_total,
-                    payment_method, notes, created_at
+                    payment_method, notes, created_at, sync_uuid
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     invoice_no,
@@ -594,6 +686,7 @@ class DatabaseManager:
                     payment_method.strip() or "Cash",
                     notes.strip(),
                     now,
+                    self._new_sync_uuid(),
                 ),
             )
             invoice_id = int(cursor.lastrowid)
@@ -651,9 +744,9 @@ class DatabaseManager:
                     """
                     INSERT INTO stock_movements (
                         part_id, movement_type, quantity_change, quantity_after,
-                        reference, note, created_at
+                        reference, note, created_at, sync_uuid
                     )
-                    VALUES (?, 'SALE', ?, ?, ?, ?, ?)
+                    VALUES (?, 'SALE', ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         item.part_id,
@@ -662,6 +755,7 @@ class DatabaseManager:
                         invoice_no,
                         f"Sold to {customer_name.strip() or 'Walk-in Customer'}",
                         now,
+                        self._new_sync_uuid(),
                     ),
                 )
 
@@ -689,7 +783,7 @@ class DatabaseManager:
             like = f"%{search.strip()}%"
             query += " AND (invoice_number LIKE ? OR customer_name LIKE ? OR customer_phone LIKE ? OR vehicle_info LIKE ?)"
             params.extend([like, like, like, like])
-        query += " ORDER BY id DESC LIMIT ?"
+        query += " ORDER BY created_at DESC, id DESC LIMIT ?"
         params.append(limit)
 
         with self._connect() as conn:
@@ -762,11 +856,14 @@ class DatabaseManager:
         Returns the number of deleted invoices.
         """
         self.backup_database()
+        now = self._now_iso()
         with self._connect() as conn:
-            count_row = conn.execute("SELECT COUNT(*) AS cnt FROM invoices").fetchone()
-            deleted = int(count_row["cnt"]) if count_row else 0
+            inv_rows = conn.execute("SELECT sync_uuid FROM invoices").fetchall()
+            deleted = len(inv_rows)
             conn.execute("DELETE FROM invoice_items")
             conn.execute("DELETE FROM invoices")
+            for row in inv_rows:
+                self._record_tombstone(conn, "invoice", str(row["sync_uuid"] or ""), now)
             conn.execute(
                 """
                 INSERT INTO settings (key, value) VALUES ('profit_reset_after_invoice_id', '0')
@@ -875,10 +972,10 @@ class DatabaseManager:
             max_id = int(max_id_row["max_id"])
             conn.execute(
                 """
-                INSERT INTO profit_resets (reset_at, previous_profit, note)
-                VALUES (?, ?, ?)
+                INSERT INTO profit_resets (reset_at, previous_profit, note, sync_uuid)
+                VALUES (?, ?, ?, ?)
                 """,
-                (now, previous_profit, note.strip()),
+                (now, previous_profit, note.strip(), self._new_sync_uuid()),
             )
             for k, v in (
                 ("profit_reset_at", now),
@@ -1003,3 +1100,618 @@ class DatabaseManager:
             raise FileNotFoundError(f"Backup file not found: {src}")
         self.backup_database()
         shutil.copy2(src, self.db_path)
+
+    # ---- Multi-PC Cloud Sync Snapshot & Smart Merge ----
+
+    def export_sync_snapshot(self) -> dict[str, Any]:
+        """Export complete store catalog, stock movements, invoices, profit resets, and tombstones."""
+        settings = self.get_settings()
+        with self._connect() as conn:
+            part_rows = conn.execute("SELECT * FROM parts ORDER BY id ASC").fetchall()
+            part_id_to_uuid = {int(r["id"]): str(r["sync_uuid"]) for r in part_rows}
+
+            parts_data = [
+                {
+                    "sync_uuid": str(r["sync_uuid"]),
+                    "barcode": r["barcode"] or "",
+                    "part_number": r["part_number"] or "",
+                    "name": r["name"],
+                    "category": r["category"] or "General",
+                    "brand": r["brand"] or "",
+                    "vehicle_compatibility": r["vehicle_compatibility"] or "",
+                    "rack_location": r["rack_location"] or "",
+                    "cost_price": float(r["cost_price"]),
+                    "selling_price": float(r["selling_price"]),
+                    "quantity": int(r["quantity"]),
+                    "min_stock": int(r["min_stock"]),
+                    "notes": r["notes"] or "",
+                    "created_at": r["created_at"],
+                    "updated_at": r["updated_at"],
+                }
+                for r in part_rows
+            ]
+
+            mv_rows = conn.execute(
+                "SELECT * FROM stock_movements ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+            movements_data = [
+                {
+                    "sync_uuid": str(r["sync_uuid"]),
+                    "part_sync_uuid": part_id_to_uuid.get(int(r["part_id"]), ""),
+                    "movement_type": r["movement_type"],
+                    "quantity_change": int(r["quantity_change"]),
+                    "quantity_after": int(r["quantity_after"]),
+                    "reference": r["reference"] or "",
+                    "note": r["note"] or "",
+                    "created_at": r["created_at"],
+                }
+                for r in mv_rows
+                if int(r["part_id"]) in part_id_to_uuid
+            ]
+
+            inv_rows = conn.execute(
+                "SELECT * FROM invoices ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+            item_rows = conn.execute(
+                "SELECT * FROM invoice_items ORDER BY invoice_id ASC, id ASC"
+            ).fetchall()
+            items_by_inv: dict[int, list[dict[str, Any]]] = {}
+            for ir in item_rows:
+                pid = ir["part_id"]
+                items_by_inv.setdefault(int(ir["invoice_id"]), []).append(
+                    {
+                        "part_sync_uuid": part_id_to_uuid.get(int(pid), "") if pid is not None else "",
+                        "barcode": ir["barcode"] or "",
+                        "part_number": ir["part_number"] or "",
+                        "part_name": ir["part_name"],
+                        "quantity": int(ir["quantity"]),
+                        "unit_price": float(ir["unit_price"]),
+                        "discount_percent": float(ir["discount_percent"]),
+                        "line_total": float(ir["line_total"]),
+                        "cost_price": float(ir["cost_price"]),
+                    }
+                )
+
+            inv_id_to_uuid: dict[int, str] = {}
+            invoices_data: list[dict[str, Any]] = []
+            for r in inv_rows:
+                iid = int(r["id"])
+                suuid = str(r["sync_uuid"])
+                inv_id_to_uuid[iid] = suuid
+                invoices_data.append(
+                    {
+                        "sync_uuid": suuid,
+                        "invoice_number": r["invoice_number"],
+                        "customer_name": r["customer_name"] or "Walk-in Customer",
+                        "customer_phone": r["customer_phone"] or "",
+                        "vehicle_info": r["vehicle_info"] or "",
+                        "subtotal": float(r["subtotal"]),
+                        "discount_amount": float(r["discount_amount"]),
+                        "tax_percent": float(r["tax_percent"]),
+                        "tax_amount": float(r["tax_amount"]),
+                        "grand_total": float(r["grand_total"]),
+                        "payment_method": r["payment_method"] or "Cash",
+                        "notes": r["notes"] or "",
+                        "created_at": r["created_at"],
+                        "items": items_by_inv.get(iid, []),
+                    }
+                )
+
+            reset_rows = conn.execute(
+                "SELECT * FROM profit_resets ORDER BY reset_at ASC, id ASC"
+            ).fetchall()
+            resets_data = [
+                {
+                    "sync_uuid": str(r["sync_uuid"]),
+                    "reset_at": r["reset_at"],
+                    "previous_profit": float(r["previous_profit"]),
+                    "note": r["note"] or "",
+                }
+                for r in reset_rows
+            ]
+
+            tomb_rows = conn.execute(
+                "SELECT entity_type, sync_uuid, deleted_at FROM sync_tombstones"
+            ).fetchall()
+            tombstones_data = [
+                {
+                    "entity_type": r["entity_type"],
+                    "sync_uuid": r["sync_uuid"],
+                    "deleted_at": r["deleted_at"],
+                }
+                for r in tomb_rows
+            ]
+
+        after_inv_raw = settings.get("profit_reset_after_invoice_id", "0")
+        after_inv_id = int(after_inv_raw) if str(after_inv_raw).isdigit() else 0
+        return {
+            "schema_version": 1,
+            "app_version": APP_VERSION,
+            "exported_at": self._now_iso(),
+            "source_device_id": settings.get("sync_device_id", ""),
+            "source_device_name": settings.get("sync_device_name", ""),
+            "parts": parts_data,
+            "stock_movements": movements_data,
+            "invoices": invoices_data,
+            "profit_resets": resets_data,
+            "profit_reset_state": {
+                "profit_reset_at": settings.get("profit_reset_at", ""),
+                "profit_reset_after_invoice_uuid": inv_id_to_uuid.get(after_inv_id, ""),
+            },
+            "tombstones": tombstones_data,
+            "store_settings": {k: settings.get(k, "") for k in SYNCABLE_STORE_SETTINGS_KEYS},
+            "store_settings_updated_at": settings.get("store_settings_updated_at", ""),
+        }
+
+    def _snapshot_has_overwrites_or_deletes(self, snapshot: dict[str, Any]) -> bool:
+        """Return True when incoming snapshot would overwrite or delete local records."""
+        remote_parts = snapshot.get("parts") or []
+        remote_tombs = snapshot.get("tombstones") or []
+        with self._connect() as conn:
+            local_parts = {
+                str(r["sync_uuid"]): str(r["updated_at"])
+                for r in conn.execute("SELECT sync_uuid, updated_at FROM parts").fetchall()
+            }
+            local_invs = {
+                str(r["sync_uuid"]): str(r["created_at"])
+                for r in conn.execute("SELECT sync_uuid, created_at FROM invoices").fetchall()
+            }
+        for rp in remote_parts:
+            suuid = str(rp.get("sync_uuid") or "")
+            if suuid in local_parts and str(rp.get("updated_at") or "") > local_parts[suuid]:
+                return True
+        for rt in remote_tombs:
+            etype = str(rt.get("entity_type") or "")
+            suuid = str(rt.get("sync_uuid") or "")
+            del_at = str(rt.get("deleted_at") or "")
+            if etype == "part" and suuid in local_parts and del_at > local_parts[suuid]:
+                return True
+            if etype == "invoice" and suuid in local_invs and del_at >= local_invs[suuid]:
+                return True
+        return False
+
+    def merge_sync_snapshot(
+        self,
+        snapshot: dict[str, Any],
+        create_backup: bool = True,
+    ) -> dict[str, int | bool]:
+        """Merge a remote sync snapshot into this SQLite database atomically."""
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("parts"), list):
+            raise ValueError("Invalid sync snapshot format.")
+
+        if create_backup and self._snapshot_has_overwrites_or_deletes(snapshot):
+            self.backup_database()
+
+        with self._connect() as conn:
+            tombstones = self._merge_tombstones(conn, snapshot.get("tombstones") or [])
+            part_stats, uuid_remap, part_uuid_to_id = self._merge_parts(
+                conn, snapshot.get("parts") or [], tombstones
+            )
+            inv_stats = self._merge_invoices(
+                conn,
+                snapshot.get("invoices") or [],
+                tombstones,
+                uuid_remap,
+                part_uuid_to_id,
+                str(snapshot.get("source_device_id") or ""),
+            )
+            movements_added = self._merge_stock_movements(
+                conn,
+                snapshot.get("stock_movements") or [],
+                uuid_remap,
+                part_uuid_to_id,
+            )
+            resets_added = self._merge_profit_resets_and_settings(conn, snapshot)
+
+        changed = any(
+            v > 0
+            for v in (
+                part_stats["parts_added"],
+                part_stats["parts_updated"],
+                part_stats["parts_deleted"],
+                inv_stats["invoices_added"],
+                inv_stats["invoices_deleted"],
+                movements_added,
+                resets_added,
+            )
+        )
+        return {
+            **part_stats,
+            **inv_stats,
+            "movements_added": movements_added,
+            "resets_added": resets_added,
+            "changed": changed,
+        }
+
+    def _merge_tombstones(
+        self,
+        conn: sqlite3.Connection,
+        remote_tombstones: list[dict[str, Any]],
+    ) -> dict[tuple[str, str], str]:
+        for rt in remote_tombstones:
+            etype = str(rt.get("entity_type") or "").strip()
+            suuid = str(rt.get("sync_uuid") or "").strip()
+            del_at = str(rt.get("deleted_at") or "").strip()
+            if etype and suuid and del_at:
+                self._record_tombstone(conn, etype, suuid, del_at)
+        rows = conn.execute(
+            "SELECT entity_type, sync_uuid, deleted_at FROM sync_tombstones"
+        ).fetchall()
+        return {
+            (str(r["entity_type"]), str(r["sync_uuid"])): str(r["deleted_at"])
+            for r in rows
+        }
+
+    def _merge_parts(
+        self,
+        conn: sqlite3.Connection,
+        remote_parts: list[dict[str, Any]],
+        tombstones: dict[tuple[str, str], str],
+    ) -> tuple[dict[str, int], dict[str, str], dict[str, int]]:
+        local_rows = conn.execute("SELECT * FROM parts").fetchall()
+        by_uuid: dict[str, sqlite3.Row] = {str(r["sync_uuid"]): r for r in local_rows}
+        by_barcode: dict[str, sqlite3.Row] = {
+            str(r["barcode"]).strip(): r for r in local_rows if (r["barcode"] or "").strip()
+        }
+
+        uuid_remap: dict[str, str] = {}
+        added = updated = deleted = 0
+
+        for rp in remote_parts:
+            r_uuid = str(rp.get("sync_uuid") or "").strip()
+            r_name = str(rp.get("name") or "").strip()
+            r_updated = str(rp.get("updated_at") or "")
+            if not r_uuid or not r_name:
+                continue
+
+            del_at = tombstones.get(("part", r_uuid), "")
+            if del_at and del_at >= r_updated:
+                existing = by_uuid.get(r_uuid)
+                if existing and del_at > str(existing["updated_at"]):
+                    conn.execute("DELETE FROM parts WHERE id = ?", (existing["id"],))
+                    by_uuid.pop(r_uuid, None)
+                    old_bc = (existing["barcode"] or "").strip()
+                    if old_bc and by_barcode.get(old_bc) is existing:
+                        by_barcode.pop(old_bc, None)
+                    deleted += 1
+                continue
+
+            r_bc = (str(rp.get("barcode") or "").strip()) or None
+            local_match = by_uuid.get(r_uuid)
+            matched_by_barcode = False
+            if local_match is None and r_bc and r_bc in by_barcode:
+                local_match = by_barcode[r_bc]
+                matched_by_barcode = True
+
+            if local_match is None:
+                conn.execute(
+                    """
+                    INSERT INTO parts (
+                        barcode, part_number, name, category, brand,
+                        vehicle_compatibility, rack_location, cost_price,
+                        selling_price, quantity, min_stock, notes,
+                        created_at, updated_at, sync_uuid
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        r_bc,
+                        str(rp.get("part_number") or "").strip(),
+                        r_name,
+                        str(rp.get("category") or "General").strip() or "General",
+                        str(rp.get("brand") or "").strip(),
+                        str(rp.get("vehicle_compatibility") or "").strip(),
+                        str(rp.get("rack_location") or "").strip(),
+                        float(rp.get("cost_price") or 0.0),
+                        float(rp.get("selling_price") or 0.0),
+                        int(rp.get("quantity") or 0),
+                        int(rp.get("min_stock") or 2),
+                        str(rp.get("notes") or "").strip(),
+                        str(rp.get("created_at") or r_updated or self._now_iso()),
+                        r_updated or self._now_iso(),
+                        r_uuid,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM parts WHERE sync_uuid = ?", (r_uuid,)).fetchone()
+                if row:
+                    by_uuid[r_uuid] = row
+                    if r_bc:
+                        by_barcode[r_bc] = row
+                added += 1
+                continue
+
+            l_uuid = str(local_match["sync_uuid"])
+            l_updated = str(local_match["updated_at"] or "")
+            if r_updated > l_updated:
+                old_bc = (local_match["barcode"] or "").strip()
+                # Avoid UNIQUE(barcode) collisions if another local row holds r_bc
+                safe_bc = r_bc
+                if safe_bc and safe_bc in by_barcode and int(by_barcode[safe_bc]["id"]) != int(local_match["id"]):
+                    safe_bc = None
+                target_uuid = r_uuid
+                if matched_by_barcode and l_uuid != r_uuid:
+                    by_uuid.pop(l_uuid, None)
+                    uuid_remap[l_uuid] = target_uuid
+                conn.execute(
+                    """
+                    UPDATE parts
+                    SET barcode = ?, part_number = ?, name = ?, category = ?, brand = ?,
+                        vehicle_compatibility = ?, rack_location = ?, cost_price = ?,
+                        selling_price = ?, quantity = ?, min_stock = ?, notes = ?,
+                        updated_at = ?, sync_uuid = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        safe_bc,
+                        str(rp.get("part_number") or "").strip(),
+                        r_name,
+                        str(rp.get("category") or "General").strip() or "General",
+                        str(rp.get("brand") or "").strip(),
+                        str(rp.get("vehicle_compatibility") or "").strip(),
+                        str(rp.get("rack_location") or "").strip(),
+                        float(rp.get("cost_price") or 0.0),
+                        float(rp.get("selling_price") or 0.0),
+                        int(rp.get("quantity") or 0),
+                        int(rp.get("min_stock") or 2),
+                        str(rp.get("notes") or "").strip(),
+                        r_updated,
+                        target_uuid,
+                        int(local_match["id"]),
+                    ),
+                )
+                refetched = conn.execute("SELECT * FROM parts WHERE id = ?", (local_match["id"],)).fetchone()
+                if refetched:
+                    by_uuid[target_uuid] = refetched
+                    if old_bc and by_barcode.get(old_bc) is local_match:
+                        by_barcode.pop(old_bc, None)
+                    if safe_bc:
+                        by_barcode[safe_bc] = refetched
+                updated += 1
+            elif matched_by_barcode and r_uuid != l_uuid:
+                uuid_remap[r_uuid] = l_uuid
+
+        # Enforce any remote tombstones against remaining local parts
+        for (etype, suuid), del_at in list(tombstones.items()):
+            if etype != "part":
+                continue
+            local_part = by_uuid.get(suuid)
+            if local_part is None:
+                continue
+            if del_at > str(local_part["updated_at"] or ""):
+                conn.execute("DELETE FROM parts WHERE id = ?", (local_part["id"],))
+                by_uuid.pop(suuid, None)
+                deleted += 1
+            else:
+                # Re-edited more recently than deletion; clear stale tombstone
+                conn.execute(
+                    "DELETE FROM sync_tombstones WHERE entity_type = 'part' AND sync_uuid = ?",
+                    (suuid,),
+                )
+
+        part_uuid_to_id = {
+            str(r["sync_uuid"]): int(r["id"])
+            for r in conn.execute("SELECT id, sync_uuid FROM parts").fetchall()
+        }
+        return (
+            {"parts_added": added, "parts_updated": updated, "parts_deleted": deleted},
+            uuid_remap,
+            part_uuid_to_id,
+        )
+
+    def _merge_invoices(
+        self,
+        conn: sqlite3.Connection,
+        remote_invoices: list[dict[str, Any]],
+        tombstones: dict[tuple[str, str], str],
+        uuid_remap: dict[str, str],
+        part_uuid_to_id: dict[str, int],
+        source_device_id: str,
+    ) -> dict[str, int]:
+        local_rows = conn.execute("SELECT id, invoice_number, created_at, sync_uuid FROM invoices").fetchall()
+        by_uuid = {str(r["sync_uuid"]): r for r in local_rows}
+        existing_numbers = {str(r["invoice_number"]) for r in local_rows}
+
+        added = deleted = 0
+        for (etype, suuid), del_at in tombstones.items():
+            if etype == "invoice" and suuid in by_uuid and del_at >= str(by_uuid[suuid]["created_at"] or ""):
+                conn.execute("DELETE FROM invoices WHERE id = ?", (by_uuid[suuid]["id"],))
+                by_uuid.pop(suuid, None)
+                deleted += 1
+
+        suffix_tag = (source_device_id or "SYNC")[:4].upper()
+        for ri in remote_invoices:
+            r_uuid = str(ri.get("sync_uuid") or "").strip()
+            r_created = str(ri.get("created_at") or "")
+            if not r_uuid or r_uuid in by_uuid:
+                continue
+            del_at = tombstones.get(("invoice", r_uuid), "")
+            if del_at and del_at >= r_created:
+                continue
+
+            base_no = str(ri.get("invoice_number") or f"SYNC-{r_uuid[:8]}").strip()
+            inv_no = base_no
+            seq = 1
+            while inv_no in existing_numbers:
+                inv_no = f"{base_no}-{suffix_tag}" if seq == 1 else f"{base_no}-{suffix_tag}{seq}"
+                seq += 1
+            existing_numbers.add(inv_no)
+
+            cursor = conn.execute(
+                """
+                INSERT INTO invoices (
+                    invoice_number, customer_name, customer_phone, vehicle_info,
+                    subtotal, discount_amount, tax_percent, tax_amount, grand_total,
+                    payment_method, notes, created_at, sync_uuid
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    inv_no,
+                    str(ri.get("customer_name") or "Walk-in Customer"),
+                    str(ri.get("customer_phone") or ""),
+                    str(ri.get("vehicle_info") or ""),
+                    float(ri.get("subtotal") or 0.0),
+                    float(ri.get("discount_amount") or 0.0),
+                    float(ri.get("tax_percent") or 0.0),
+                    float(ri.get("tax_amount") or 0.0),
+                    float(ri.get("grand_total") or 0.0),
+                    str(ri.get("payment_method") or "Cash"),
+                    str(ri.get("notes") or ""),
+                    r_created or self._now_iso(),
+                    r_uuid,
+                ),
+            )
+            inv_id = int(cursor.lastrowid)
+            for item in ri.get("items") or []:
+                raw_puuid = str(item.get("part_sync_uuid") or "")
+                mapped_puuid = uuid_remap.get(raw_puuid, raw_puuid)
+                pid = part_uuid_to_id.get(mapped_puuid)
+                conn.execute(
+                    """
+                    INSERT INTO invoice_items (
+                        invoice_id, part_id, barcode, part_number, part_name,
+                        quantity, unit_price, discount_percent, line_total, cost_price
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        inv_id,
+                        pid,
+                        str(item.get("barcode") or ""),
+                        str(item.get("part_number") or ""),
+                        str(item.get("part_name") or ""),
+                        int(item.get("quantity") or 0),
+                        float(item.get("unit_price") or 0.0),
+                        float(item.get("discount_percent") or 0.0),
+                        float(item.get("line_total") or 0.0),
+                        float(item.get("cost_price") or 0.0),
+                    ),
+                )
+            added += 1
+
+        return {"invoices_added": added, "invoices_deleted": deleted}
+
+    def _merge_stock_movements(
+        self,
+        conn: sqlite3.Connection,
+        remote_movements: list[dict[str, Any]],
+        uuid_remap: dict[str, str],
+        part_uuid_to_id: dict[str, int],
+    ) -> int:
+        existing_uuids = {
+            str(r["sync_uuid"])
+            for r in conn.execute("SELECT sync_uuid FROM stock_movements").fetchall()
+        }
+        added = 0
+        for rm in remote_movements:
+            r_uuid = str(rm.get("sync_uuid") or "").strip()
+            if not r_uuid or r_uuid in existing_uuids:
+                continue
+            raw_puuid = str(rm.get("part_sync_uuid") or "").strip()
+            mapped_puuid = uuid_remap.get(raw_puuid, raw_puuid)
+            part_id = part_uuid_to_id.get(mapped_puuid)
+            if part_id is None:
+                continue
+            conn.execute(
+                """
+                INSERT INTO stock_movements (
+                    part_id, movement_type, quantity_change, quantity_after,
+                    reference, note, created_at, sync_uuid
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    part_id,
+                    str(rm.get("movement_type") or "ADJUST"),
+                    int(rm.get("quantity_change") or 0),
+                    int(rm.get("quantity_after") or 0),
+                    str(rm.get("reference") or ""),
+                    str(rm.get("note") or ""),
+                    str(rm.get("created_at") or self._now_iso()),
+                    r_uuid,
+                ),
+            )
+            existing_uuids.add(r_uuid)
+            added += 1
+        return added
+
+    def _merge_profit_resets_and_settings(
+        self,
+        conn: sqlite3.Connection,
+        snapshot: dict[str, Any],
+    ) -> int:
+        existing_resets = {
+            str(r["sync_uuid"])
+            for r in conn.execute("SELECT sync_uuid FROM profit_resets").fetchall()
+        }
+        added = 0
+        for rr in snapshot.get("profit_resets") or []:
+            r_uuid = str(rr.get("sync_uuid") or "").strip()
+            if not r_uuid or r_uuid in existing_resets:
+                continue
+            conn.execute(
+                """
+                INSERT INTO profit_resets (reset_at, previous_profit, note, sync_uuid)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    str(rr.get("reset_at") or ""),
+                    float(rr.get("previous_profit") or 0.0),
+                    str(rr.get("note") or ""),
+                    r_uuid,
+                ),
+            )
+            existing_resets.add(r_uuid)
+            added += 1
+
+        # Reconcile profit reset state cleanly if remote reset is newer
+        reset_state = snapshot.get("profit_reset_state") or {}
+        r_reset_at = str(reset_state.get("profit_reset_at") or "").strip()
+        local_reset_row = conn.execute(
+            "SELECT value FROM settings WHERE key = 'profit_reset_at'"
+        ).fetchone()
+        local_reset_at = str(local_reset_row["value"]).strip() if local_reset_row else ""
+        if r_reset_at and r_reset_at > local_reset_at:
+            after_uuid = str(reset_state.get("profit_reset_after_invoice_uuid") or "").strip()
+            inv_row = (
+                conn.execute("SELECT id FROM invoices WHERE sync_uuid = ?", (after_uuid,)).fetchone()
+                if after_uuid
+                else None
+            )
+            if inv_row is not None:
+                after_id = int(inv_row["id"])
+            else:
+                max_row = conn.execute(
+                    "SELECT COALESCE(MAX(id), 0) AS max_id FROM invoices WHERE created_at <= ?",
+                    (r_reset_at,),
+                ).fetchone()
+                after_id = int(max_row["max_id"]) if max_row else 0
+            for k, v in (
+                ("profit_reset_at", r_reset_at),
+                ("profit_reset_after_invoice_id", str(after_id)),
+            ):
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (k, v),
+                )
+
+        # Merge store-level settings if newer than local store settings edit
+        remote_settings_ts = str(snapshot.get("store_settings_updated_at") or "").strip()
+        local_ts_row = conn.execute(
+            "SELECT value FROM settings WHERE key = 'store_settings_updated_at'"
+        ).fetchone()
+        local_settings_ts = str(local_ts_row["value"]).strip() if local_ts_row else ""
+        remote_store_settings = snapshot.get("store_settings") or {}
+        if remote_settings_ts and remote_settings_ts > local_settings_ts and isinstance(remote_store_settings, dict):
+            for key in SYNCABLE_STORE_SETTINGS_KEYS:
+                if key in remote_store_settings:
+                    conn.execute(
+                        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (key, str(remote_store_settings[key])),
+                    )
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('store_settings_updated_at', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (remote_settings_ts,),
+            )
+
+        return added

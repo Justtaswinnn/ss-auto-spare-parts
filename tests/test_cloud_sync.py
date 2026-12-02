@@ -1,0 +1,292 @@
+"""Tests for multi-PC database smart merge and Private GitHub Gist Cloud Sync."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import time
+from typing import Any
+
+from PySide6.QtWidgets import QApplication
+import pytest
+
+from app.cloud_sync import (
+    SYNC_GIST_FILENAME,
+    fetch_gist_snapshot,
+    snapshot_digest,
+    sync_database_with_gist,
+)
+from app.database import DatabaseManager
+from app.models import CartItem, Part
+from app.ui.main_window import MainWindow
+
+
+class _FakeGistBackend:
+    """In-memory mock of GitHub Secret Gist REST endpoints."""
+
+    def __init__(self) -> None:
+        self.gists: dict[str, dict[str, Any]] = {}
+        self.seq = 0
+        self.raw_blobs: dict[str, str] = {}
+
+    def handle_request(self, req) -> dict[str, Any]:
+        url = req.full_url
+        method = req.get_method()
+        headers = {k.lower(): v for k, v in req.header_items()}
+        assert headers.get("authorization", "").startswith("Bearer ")
+
+        if url in self.raw_blobs:
+            return {"_raw": self.raw_blobs[url]}
+
+        if method == "GET" and url.startswith("https://api.github.com/gists?"):
+            return list(self.gists.values())
+
+        if method == "POST" and url == "https://api.github.com/gists":
+            body = json.loads(req.data.decode("utf-8"))
+            self.seq += 1
+            gid = f"gist_priv_{self.seq}"
+            gist = {
+                "id": gid,
+                "description": body.get("description", ""),
+                "public": bool(body.get("public", False)),
+                "updated_at": f"2026-12-02T10:00:0{self.seq}Z",
+                "html_url": f"https://gist.github.com/user/{gid}",
+                "files": body.get("files", {}),
+            }
+            self.gists[gid] = gist
+            return gist
+
+        if url.startswith("https://api.github.com/gists/"):
+            gid = url.rsplit("/", 1)[-1]
+            gist = self.gists.get(gid)
+            if gist is None:
+                raise RuntimeError("Unexpected 404 in fake backend")
+            if method == "GET":
+                return gist
+            if method == "PATCH":
+                body = json.loads(req.data.decode("utf-8"))
+                self.seq += 1
+                for fname, fdata in body.get("files", {}).items():
+                    gist["files"][fname] = fdata
+                gist["updated_at"] = f"2026-12-02T10:00:{self.seq:02d}Z"
+                return gist
+
+        raise AssertionError(f"Unhandled fake request: {method} {url}")
+
+
+class _FakeUrlopenResp:
+    def __init__(self, payload: Any) -> None:
+        if isinstance(payload, dict) and "_raw" in payload:
+            self._bytes = payload["_raw"].encode("utf-8")
+        else:
+            self._bytes = json.dumps(payload).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._bytes
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+def _install_fake_github(monkeypatch: pytest.MonkeyPatch, backend: _FakeGistBackend) -> None:
+    def fake_urlopen(req, timeout=25.0, context=None):
+        return _FakeUrlopenResp(backend.handle_request(req))
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+
+
+def test_two_pc_smart_merge_parts_invoices_stock_and_profit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _FakeGistBackend()
+    _install_fake_github(monkeypatch, backend)
+
+    store_db = DatabaseManager(tmp_path / "store_pc.db")
+    home_db = DatabaseManager(tmp_path / "home_pc.db")
+
+    # Store PC adds parts & sells 2 units
+    p1_id = store_db.add_part(
+        Part(
+            barcode="SS000101",
+            part_number="BP-101",
+            name="Front Brake Pad Set",
+            category="Brakes",
+            brand="Bosch",
+            cost_price=400.0,
+            selling_price=650.0,
+            quantity=10,
+        )
+    )
+    store_db.add_part(
+        Part(
+            barcode="SS000102",
+            part_number="OF-202",
+            name="Engine Oil Filter",
+            category="Filters",
+            cost_price=120.0,
+            selling_price=210.0,
+            quantity=6,
+        )
+    )
+    store_db.create_invoice(
+        [CartItem(p1_id, "SS000101", "BP-101", "Front Brake Pad Set", 650.0, quantity=2)],
+        customer_name="Ramesh Auto Garage",
+    )
+
+    # First-time setup from Store PC creates a Private Gist
+    res_store = sync_database_with_gist(
+        store_db, token="ghp_testtoken123", create_if_missing=True
+    )
+    assert res_store.pushed is True
+    assert backend.gists[res_store.gist_id]["public"] is False
+
+    # Home PC auto-finds & syncs without knowing gist_id in advance
+    res_home = sync_database_with_gist(home_db, token="ghp_testtoken123", create_if_missing=False)
+    assert res_home.gist_id == res_store.gist_id
+    assert res_home.pulled_changes is True
+    assert res_home.pushed is False  # Already matches Store PC cleanly
+    assert res_home.stats["parts_added"] == 2
+    assert res_home.stats["invoices_added"] == 1
+
+    home_parts = {p.barcode: p for p in home_db.list_parts()}
+    assert home_parts["SS000101"].quantity == 8
+    assert home_parts["SS000102"].name == "Engine Oil Filter"
+    home_summary = home_db.get_dashboard_summary()
+    store_summary = store_db.get_dashboard_summary()
+    assert home_summary["today_sales"] == store_summary["today_sales"]
+    assert home_summary["today_profit"] == store_summary["today_profit"]
+
+    # Wait briefly so Home PC addition gets newer/distinct timestamp & both PCs converge
+    time.sleep(1.05)
+    home_db.add_part(
+        Part(
+            barcode="SS000103",
+            part_number="SP-303",
+            name="Iridium Spark Plug",
+            category="Engine",
+            cost_price=150.0,
+            selling_price=240.0,
+            quantity=12,
+        )
+    )
+    res_home_push = sync_database_with_gist(home_db, token="ghp_testtoken123", gist_id=res_home.gist_id)
+    assert res_home_push.pushed is True
+
+    res_store_pull = sync_database_with_gist(store_db, token="ghp_testtoken123", gist_id=res_store.gist_id)
+    assert res_store_pull.pulled_changes is True
+    store_barcodes = {p.barcode for p in store_db.list_parts()}
+    assert "SS000103" in store_barcodes
+
+
+def test_sync_tombstone_deletes_part_and_is_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _FakeGistBackend()
+    _install_fake_github(monkeypatch, backend)
+
+    pc1 = DatabaseManager(tmp_path / "pc1.db")
+    pc2 = DatabaseManager(tmp_path / "pc2.db")
+
+    pid = pc1.add_part(Part(barcode="DEL-1", name="Temp Gasket", quantity=3))
+    out1 = sync_database_with_gist(pc1, token="ghp_abc", create_if_missing=True)
+    out2 = sync_database_with_gist(pc2, token="ghp_abc", gist_id=out1.gist_id)
+    assert out2.stats["parts_added"] == 1
+
+    # Idempotent repeat check produces zero push/pull
+    idle_check = sync_database_with_gist(pc2, token="ghp_abc", gist_id=out1.gist_id)
+    assert idle_check.pushed is False
+    assert idle_check.pulled_changes is False
+    assert idle_check.summary_line == "Up to date"
+
+    # Delete on PC1 after timestamp advances cleanly -> tombstone deletes from PC2
+    time.sleep(1.05)
+    pc1.delete_part(pid)
+    push_del = sync_database_with_gist(pc1, token="ghp_abc", gist_id=out1.gist_id)
+    assert push_del.pushed is True
+
+    pull_del = sync_database_with_gist(pc2, token="ghp_abc", gist_id=out1.gist_id)
+    assert pull_del.stats["parts_deleted"] == 1
+    assert pc2.list_parts() == []
+
+
+def test_barcode_collision_and_invoice_number_disambiguation(tmp_path: Path) -> None:
+    pc1 = DatabaseManager(tmp_path / "c1.db")
+    pc2 = DatabaseManager(tmp_path / "c2.db")
+
+    p1_id = pc1.add_part(Part(barcode="SAME-99", name="Old Rotor", selling_price=500.0, quantity=4))
+    pc1.create_invoice([CartItem(p1_id, "SAME-99", "", "Old Rotor", 500.0, quantity=1)])
+
+    time.sleep(1.05)
+    p2_id = pc2.add_part(Part(barcode="SAME-99", name="Updated Ceramic Rotor", selling_price=750.0, quantity=9))
+    pc2.create_invoice([CartItem(p2_id, "SAME-99", "", "Updated Ceramic Rotor", 750.0, quantity=1)])
+
+    snap_pc2 = pc2.export_sync_snapshot()
+    stats = pc1.merge_sync_snapshot(snap_pc2, create_backup=True)
+
+    assert stats["parts_updated"] == 1
+    assert stats["invoices_added"] == 1
+    merged_part = pc1.get_part_by_barcode("SAME-99")
+    assert merged_part is not None
+    assert merged_part.name == "Updated Ceramic Rotor"
+    assert len(pc1.list_invoices()) == 2
+
+
+def test_public_gist_rejected_and_truncated_raw_url_supported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _FakeGistBackend()
+    _install_fake_github(monkeypatch, backend)
+
+    db = DatabaseManager(tmp_path / "sec.db")
+    db.add_part(Part(barcode="SEC-1", name="Clutch Plate", cost_price=900.0, selling_price=1250.0, quantity=5))
+    snap = db.export_sync_snapshot()
+
+    # Simulate an unsafe public gist and verify sync refuses it
+    backend.gists["public_gist"] = {
+        "id": "public_gist",
+        "description": "Unsafe public gist",
+        "public": True,
+        "updated_at": "2026-12-02T12:00:00Z",
+        "files": {SYNC_GIST_FILENAME: {"content": json.dumps(snap)}},
+    }
+    with pytest.raises(ValueError, match="Public"):
+        sync_database_with_gist(db, token="ghp_test", gist_id="public_gist")
+
+    # Simulate a large truncated private gist fetched via raw_url
+    raw_url = "https://gist.githubusercontent.com/user/big_priv/raw/ss_auto_parts_sync.json"
+    backend.raw_blobs[raw_url] = json.dumps(snap)
+    backend.gists["big_priv"] = {
+        "id": "big_priv",
+        "description": "Large Private Sync",
+        "public": False,
+        "updated_at": "2026-12-02T12:05:00Z",
+        "files": {
+            SYNC_GIST_FILENAME: {
+                "truncated": True,
+                "raw_url": raw_url,
+                "content": "{truncated...",
+            }
+        },
+    }
+    fetched, _, is_public = fetch_gist_snapshot("ghp_test", "https://gist.github.com/user/big_priv")
+    assert is_public is False
+    assert snapshot_digest(fetched) == snapshot_digest(snap)
+
+
+def test_main_window_includes_cloud_sync_tab_offscreen(tmp_path: Path) -> None:
+    app = QApplication.instance() or QApplication([])
+    db = DatabaseManager(tmp_path / "ui_sync.db")
+    win = MainWindow(db)
+    try:
+        assert win.page_count == 7
+        assert win.sync_tab is not None
+        assert win.top_sync_btn.text() == "Sync"
+        win.sync_tab.device_name_edit.setText("Owner Laptop")
+        win.sync_tab._save_form_settings()
+        assert db.get_setting("sync_device_name") == "Owner Laptop"
+    finally:
+        win.close()
+        app.processEvents()

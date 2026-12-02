@@ -11,6 +11,7 @@ A Windows desktop application for **SS AUTO SPARE PARTS** to track spare parts i
   3. **Webcam / Camera Scanning**: Live video barcode scanning via OpenCV + ZXing-C++ (supports EAN-13, UPC, Code 128, Code 39, QR, DataMatrix, etc.).
 - **Billing & Receipts**: Scan items into a cart, apply item/bill discounts & GST/tax, print receipts, save PDF receipts, and search invoice history.
 - **Import / Export & Backups**: Import/export parts in CSV and Excel (`.xlsx`), export invoices to Excel, configure the Profit Reset password, and create/restore SQLite database backups in `store_data/`.
+- **Multi-PC Cloud Sync (Private GitHub Gist)**: Sync newly added parts, stock levels, invoices, and today's profit securely between your Store PC and Owner/Home PC via a Secret (Private) GitHub Gist.
 - **Updates (GitHub Auto-Update & USB)**: Automatically checks `Justtaswinnn/ss-auto-spare-parts` on GitHub Releases when opened, shows an in-app update banner, and supports one-click **Update Now & Restart** (plus USB `.zip`/folder offline updates and `publish_update.bat` for pushing new GitHub releases).
 
 ## Running the App

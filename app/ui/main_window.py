@@ -36,6 +36,7 @@ from app.ui.inventory_tab import InventoryTab
 from app.ui.part_dialog import PartDialog
 from app.ui.scan_tab import ScanTab
 from app.ui.settings_tab import SettingsTab
+from app.ui.sync_tab import SyncTab
 from app.ui.theme import NAV_ICONS, get_brand_icon, get_brand_pixmap, make_svg_icon
 from app.ui.updates_tab import UpdatesTab
 from app.updater import launch_restart
@@ -63,6 +64,7 @@ class MainWindow(QMainWindow):
         self._maybe_autoconnect_serial()
         if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
             QTimer.singleShot(2000, self.updates_tab.start_background_update_check)
+            QTimer.singleShot(3500, self.sync_tab.start_background_sync)
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -111,6 +113,7 @@ class MainWindow(QMainWindow):
         self.inventory_tab = InventoryTab(self.db)
         self.scan_tab = ScanTab(self.db)
         self.billing_tab = BillingTab(self.db)
+        self.sync_tab = SyncTab(self.db)
         self.updates_tab = UpdatesTab(self.db)
         self.settings_tab = SettingsTab(self.db)
 
@@ -119,6 +122,7 @@ class MainWindow(QMainWindow):
             ("Parts Catalog", "Manage spare parts, racks & stock levels", "inventory", self.inventory_tab),
             ("Barcode Scanner", "USB Wedge, Serial COM & Camera scan", "scan", self.scan_tab),
             ("Billing && POS", "Scan to cart, receipts & recent invoices", "billing", self.billing_tab),
+            ("Cloud Sync", "Sync added parts, stock & sales across PCs", "sync", self.sync_tab),
             ("Updates", "Online & USB offline updates", "updates", self.updates_tab),
             ("Settings", "Store info, scanner defaults & security", "settings", self.settings_tab),
         ]
@@ -193,6 +197,9 @@ class MainWindow(QMainWindow):
         title_col.addWidget(self.page_title_lbl)
         title_col.addWidget(self.page_sub_lbl)
 
+        self.top_sync_btn = QPushButton("Sync")
+        self.top_sync_btn.setToolTip("Sync spare parts, stock & sales via Private GitHub Gist")
+        self.top_sync_btn.clicked.connect(self._on_top_sync_clicked)
         quick_scan_btn = QPushButton("Quick Scan")
         quick_scan_btn.clicked.connect(lambda: self._switch_page(2))
         quick_bill_btn = QPushButton("New Bill")
@@ -200,6 +207,7 @@ class MainWindow(QMainWindow):
         quick_bill_btn.clicked.connect(lambda: self._switch_page(3))
 
         tb_layout.addLayout(title_col, 1)
+        tb_layout.addWidget(self.top_sync_btn)
         tb_layout.addWidget(quick_scan_btn)
         tb_layout.addWidget(quick_bill_btn)
         right_layout.addWidget(topbar)
@@ -225,7 +233,7 @@ class MainWindow(QMainWindow):
         ub_install_btn.setProperty("variant", "primary")
         ub_install_btn.clicked.connect(self._on_banner_install_clicked)
         ub_view_btn = QPushButton("Details")
-        ub_view_btn.clicked.connect(lambda: self._switch_page(4))
+        ub_view_btn.clicked.connect(lambda: self._switch_page(self.stack.indexOf(self.updates_tab)))
         ub_skip_btn = QPushButton("Skip Version")
         ub_skip_btn.clicked.connect(self._on_banner_skip_clicked)
         ub_close_btn = QPushButton("Later")
@@ -255,8 +263,11 @@ class MainWindow(QMainWindow):
         self.scan_tab.send_to_bill_requested.connect(self._send_barcode_to_bill)
         self.settings_tab.settings_saved.connect(self._on_settings_saved)
         self.dashboard_tab.password_configured.connect(self.settings_tab.refresh_password_status)
+        self.dashboard_tab.profit_reset_completed.connect(self.sync_tab.schedule_debounced_push)
         self.updates_tab.restart_requested.connect(self._restart_application)
         self.updates_tab.update_available.connect(self._on_update_available)
+        self.sync_tab.sync_data_changed.connect(self._on_cloud_sync_data_changed)
+        self.sync_tab.sync_status_updated.connect(self._on_sync_status_updated)
 
         # Hardware scanner signals
         self.scan_tab.serial_connect_requested.connect(self.start_serial_scanner)
@@ -329,12 +340,37 @@ class MainWindow(QMainWindow):
     def _on_inventory_changed(self) -> None:
         self.dashboard_tab.refresh()
         self.inventory_tab.refresh()
+        self.sync_tab.refresh_local_summary()
+        self.sync_tab.schedule_debounced_push()
 
     def _on_settings_saved(self) -> None:
         self._apply_settings()
         self.dashboard_tab.refresh()
         self.inventory_tab.refresh()
         self.billing_tab.refresh_invoices()
+        self.sync_tab.refresh_local_summary()
+        self.sync_tab.schedule_debounced_push()
+
+    def _on_top_sync_clicked(self) -> None:
+        if not self.db.get_setting("sync_github_token", "").strip():
+            self._switch_page(self.stack.indexOf(self.sync_tab))
+            return
+        self.sync_tab.start_sync(silent=False)
+
+    def _on_cloud_sync_data_changed(self) -> None:
+        self._apply_settings()
+        self.dashboard_tab.refresh()
+        self.inventory_tab.refresh()
+        self.billing_tab.refresh_invoices()
+        self.settings_tab.load_settings()
+
+    def _on_sync_status_updated(self, status_text: str) -> None:
+        self.top_sync_btn.setToolTip(f"Cloud Sync: {status_text}")
+        if status_text.startswith("Syncing"):
+            self.top_sync_btn.setText("Syncing...")
+        else:
+            self.top_sync_btn.setText("Sync")
+        self.statusBar().showMessage(f"Cloud Sync: {status_text}", 5000)
 
     def _send_barcode_to_bill(self, code: str) -> None:
         self._switch_page(3)
@@ -428,14 +464,15 @@ class MainWindow(QMainWindow):
             f"Update v{manifest.version} is available on GitHub (you are on v{APP_VERSION})."
         )
         self.update_banner.setVisible(True)
-        nav_btn, _, _, _ = self._nav_buttons[4]
+        updates_idx = self.stack.indexOf(self.updates_tab)
+        nav_btn, _, _, _ = self._nav_buttons[updates_idx]
         nav_btn.setText("Updates (New)")
 
     def _on_banner_install_clicked(self) -> None:
         if self._pending_update_manifest is None:
             return
         self.update_banner.hide()
-        self._switch_page(4)
+        self._switch_page(self.stack.indexOf(self.updates_tab))
         self.updates_tab.install_pending_manifest_and_restart(self._pending_update_manifest)
 
     def _on_banner_skip_clicked(self) -> None:
@@ -448,6 +485,7 @@ class MainWindow(QMainWindow):
     def _restart_application(self, swap_script_path: str) -> None:
         self.stop_serial_scanner()
         self.stop_camera_scanner()
+        self.sync_tab.shutdown()
         launch_restart(swap_script_path)
         app = QApplication.instance()
         if app is not None:
@@ -456,4 +494,5 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         self.stop_serial_scanner()
         self.stop_camera_scanner()
+        self.sync_tab.shutdown()
         super().closeEvent(event)
