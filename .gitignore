@@ -1,0 +1,24 @@
+# Virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Build & installer artifacts
+build/
+dist/
+dist_stage/
+installer_output/
+_store_data_preserve/
+*.spec
+
+# Live store database, backups & exports (never commit store data)
+store_data/
+*.db
+*.db-journal
+
+# Windows explorer / editor files
+Thumbs.db
+Desktop.ini
+*.lnk

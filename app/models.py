@@ -1,0 +1,118 @@
+"""Data models for SS AUTO SPARE PARTS."""
+
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Part:
+    """Represents an auto spare part tracked in the store inventory."""
+
+    name: str
+    id: int | None = None
+    barcode: str = ""
+    part_number: str = ""
+    category: str = "General"
+    brand: str = ""
+    vehicle_compatibility: str = ""
+    rack_location: str = ""
+    cost_price: float = 0.0
+    selling_price: float = 0.0
+    quantity: int = 0
+    min_stock: int = 2
+    notes: str = ""
+    created_at: str = ""
+    updated_at: str = ""
+
+    @property
+    def is_low_stock(self) -> bool:
+        """Return True when quantity is at or below the minimum stock threshold."""
+        return self.quantity <= self.min_stock
+
+    @property
+    def stock_value(self) -> float:
+        """Return total cost value of remaining units."""
+        return round(self.cost_price * max(self.quantity, 0), 2)
+
+
+@dataclass
+class StockMovement:
+    """Audit record for any stock change."""
+
+    id: int
+    part_id: int
+    part_name: str
+    barcode: str
+    movement_type: str  # IN, OUT, SALE, ADJUST
+    quantity_change: int
+    quantity_after: int
+    reference: str
+    note: str
+    created_at: str
+
+
+@dataclass
+class CartItem:
+    """Line item in an active billing cart before checkout."""
+
+    part_id: int
+    barcode: str
+    part_number: str
+    name: str
+    unit_price: float
+    quantity: int = 1
+    max_available: int = 0
+    discount_percent: float = 0.0
+
+    @property
+    def line_total(self) -> float:
+        """Compute net line total after item discount."""
+        gross = self.unit_price * self.quantity
+        discount = gross * (self.discount_percent / 100.0)
+        return round(gross - discount, 2)
+
+
+@dataclass
+class InvoiceItem:
+    """Persisted line item belonging to an invoice."""
+
+    id: int | None
+    invoice_id: int | None
+    part_id: int | None
+    barcode: str
+    part_number: str
+    part_name: str
+    quantity: int
+    unit_price: float
+    discount_percent: float
+    line_total: float
+    cost_price: float = 0.0
+
+
+@dataclass
+class ProfitResetRecord:
+    """Audit record for password-protected Today's Profit resets."""
+
+    id: int
+    reset_at: str
+    previous_profit: float
+    note: str = ""
+
+
+@dataclass
+class Invoice:
+    """Persisted sales invoice."""
+
+    id: int | None
+    invoice_number: str
+    customer_name: str = "Walk-in Customer"
+    customer_phone: str = ""
+    vehicle_info: str = ""
+    subtotal: float = 0.0
+    discount_amount: float = 0.0
+    tax_percent: float = 0.0
+    tax_amount: float = 0.0
+    grand_total: float = 0.0
+    payment_method: str = "Cash"
+    notes: str = ""
+    created_at: str = ""
+    items: list[InvoiceItem] = field(default_factory=list)

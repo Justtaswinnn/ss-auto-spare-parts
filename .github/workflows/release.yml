@@ -1,0 +1,120 @@
+name: Build and Release SS Auto Spare Parts
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.1)"
+        required: true
+        default: "1.0.1"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Determine release version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $v = "${{ inputs.version }}".TrimStart("v", "V")
+          } else {
+            $v = "${{ github.ref_name }}".TrimStart("v", "V")
+          }
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Stamp version into app/config.py and installer.iss
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $cfg = Get-Content "app/config.py" -Raw
+          $cfg = $cfg -replace 'APP_VERSION\s*=\s*"[^"]+"', "APP_VERSION = `"$v`""
+          Set-Content "app/config.py" $cfg -NoNewline -Encoding UTF8
+
+          $iss = Get-Content "installer.iss" -Raw
+          $iss = $iss -replace '#define MyAppVersion "[^"]+"', "#define MyAppVersion `"$v`""
+          Set-Content "installer.iss" $iss -NoNewline -Encoding UTF8
+
+      - name: Run test suite
+        shell: pwsh
+        run: |
+          $env:QT_QPA_PLATFORM = "offscreen"
+          pytest -v
+
+      - name: Build Windows EXE with PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --windowed `
+            --name "SS Auto Spare Parts" `
+            --icon "assets\app_icon.ico" `
+            --add-data "assets;assets" `
+            --collect-all zxingcpp `
+            --exclude-module PySide6.QtWebEngineCore `
+            --exclude-module PySide6.QtWebEngineWidgets `
+            --exclude-module PySide6.QtWebEngineQuick `
+            --exclude-module PySide6.QtQuick `
+            --exclude-module PySide6.QtQml `
+            main.py
+
+      - name: Package portable update ZIP for self-updater
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path "release_artifacts" | Out-Null
+          $zipPath = "release_artifacts\SS_Auto_Spare_Parts_Update_v$v.zip"
+          python -c "
+          import json, zipfile
+          from pathlib import Path
+          from datetime import datetime
+          root = Path(r'dist\SS Auto Spare Parts')
+          manifest = {
+              'app_name': 'SS AUTO SPARE PARTS',
+              'version': '$v',
+              'built_at': datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC'),
+              'release_notes': 'SS AUTO SPARE PARTS v$v'
+          }
+          with zipfile.ZipFile(r'$zipPath', 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+              zf.writestr('update_manifest.json', json.dumps(manifest, indent=2))
+              for p in sorted(root.rglob('*')):
+                  if p.is_file():
+                      zf.write(p, arcname=p.relative_to(root).as_posix())
+          print('Created', r'$zipPath')
+          "
+
+      - name: Ensure Inno Setup 6 and build Windows Setup EXE
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y
+          }
+          & $iscc "installer.iss"
+          Copy-Item "installer_output\*.exe" "release_artifacts\"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: SS AUTO SPARE PARTS v${{ steps.ver.outputs.version }}
+          generate_release_notes: true
+          files: release_artifacts/*

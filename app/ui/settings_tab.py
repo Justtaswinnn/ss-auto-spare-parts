@@ -1,0 +1,267 @@
+"""Redesigned Settings, Security & Backup page for SS AUTO SPARE PARTS."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.barcode_service import list_serial_ports
+from app.config import BACKUP_DIR
+from app.database import DatabaseManager
+from app.ui.widgets import SectionCard
+
+
+class SettingsTab(QWidget):
+    """Configure store details, barcode scanner preferences, profit password, and backups."""
+
+    settings_saved = Signal()
+
+    def __init__(self, db: DatabaseManager, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.db = db
+        self._build_ui()
+        self.load_settings()
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 8, 12)
+        layout.setSpacing(14)
+
+        # Store details card
+        store_card = SectionCard("Store Details && Tax", "Shown on printed and PDF customer receipts")
+        store_form = QFormLayout()
+        store_form.setVerticalSpacing(12)
+        store_form.setHorizontalSpacing(16)
+        store_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+
+        self.store_name_edit = QLineEdit()
+        self.store_address_edit = QLineEdit()
+        self.store_phone_edit = QLineEdit()
+        self.store_gstin_edit = QLineEdit()
+        self.currency_edit = QLineEdit()
+        self.currency_edit.setMaximumWidth(100)
+        self.tax_spin = QDoubleSpinBox()
+        self.tax_spin.setRange(0.0, 100.0)
+        self.tax_spin.setDecimals(2)
+        self.tax_spin.setSuffix(" %")
+        self.tax_spin.setMinimumWidth(140)
+        self.footer_edit = QLineEdit()
+
+        store_form.addRow("Store Name:", self.store_name_edit)
+        store_form.addRow("Address:", self.store_address_edit)
+        store_form.addRow("Phone:", self.store_phone_edit)
+        store_form.addRow("GSTIN / Tax ID:", self.store_gstin_edit)
+        store_form.addRow("Currency Symbol:", self.currency_edit)
+        store_form.addRow("Default Tax / GST:", self.tax_spin)
+        store_form.addRow("Receipt Footer:", self.footer_edit)
+        store_card.body_layout.addLayout(store_form)
+
+        save_btn = QPushButton("Save Store && Scanner Settings")
+        save_btn.setProperty("variant", "primary")
+        save_btn.clicked.connect(self.save_settings)
+        store_card.add_header_widget(save_btn)
+        layout.addWidget(store_card)
+
+        # Scanner preferences card
+        scanner_card = SectionCard("Barcode Scanner Preferences", "Defaults for USB Wedge, Serial COM, and Camera")
+        scanner_form = QFormLayout()
+        scanner_form.setVerticalSpacing(12)
+        scanner_form.setHorizontalSpacing(16)
+        scanner_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+
+        self.wedge_global_cb = QCheckBox("Enable global USB keyboard-wedge capture across pages")
+        self.beep_cb = QCheckBox("Play confirmation beep on successful scan")
+        self.serial_port_combo = QComboBox()
+        self.serial_baud_combo = QComboBox()
+        self.serial_baud_combo.addItems(["9600", "19200", "38400", "57600", "115200"])
+        self.serial_auto_cb = QCheckBox("Auto-connect serial COM scanner on app startup")
+        self.cam_idx_spin = QSpinBox()
+        self.cam_idx_spin.setRange(0, 10)
+        self.cam_idx_spin.setMinimumWidth(110)
+
+        scanner_form.addRow(self.wedge_global_cb)
+        scanner_form.addRow(self.beep_cb)
+        scanner_form.addRow("Default COM Port:", self.serial_port_combo)
+        scanner_form.addRow("Default Baudrate:", self.serial_baud_combo)
+        scanner_form.addRow(self.serial_auto_cb)
+        scanner_form.addRow("Default Camera Index:", self.cam_idx_spin)
+        scanner_card.body_layout.addLayout(scanner_form)
+        layout.addWidget(scanner_card)
+
+        # Security card
+        security_card = SectionCard(
+            "Today's Profit Reset Password",
+            "Protects the Dashboard profit reset button from unauthorized resets",
+        )
+        security_form = QFormLayout()
+        security_form.setVerticalSpacing(12)
+        security_form.setHorizontalSpacing(16)
+        security_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+
+        self.pw_status_lbl = QLabel()
+        self.current_pw_edit = QLineEdit()
+        self.current_pw_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.current_pw_edit.setPlaceholderText("Required only when changing an existing password")
+        self.new_pw_edit = QLineEdit()
+        self.new_pw_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.new_pw_edit.setPlaceholderText("Minimum 4 characters")
+        self.confirm_pw_edit = QLineEdit()
+        self.confirm_pw_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.confirm_pw_edit.setPlaceholderText("Re-enter new password")
+        self.set_pw_btn = QPushButton("Set / Update Password")
+        self.set_pw_btn.setProperty("variant", "warning")
+        self.set_pw_btn.clicked.connect(self._update_profit_password)
+        security_card.add_header_widget(self.set_pw_btn)
+
+        security_form.addRow("Status:", self.pw_status_lbl)
+        security_form.addRow("Current Password:", self.current_pw_edit)
+        security_form.addRow("New Password:", self.new_pw_edit)
+        security_form.addRow("Confirm Password:", self.confirm_pw_edit)
+        security_card.body_layout.addLayout(security_form)
+        layout.addWidget(security_card)
+
+        # Database backup card
+        backup_card = SectionCard("Database Backup && Restore", f"Live database: {self.db.db_path}")
+        backup_row = QHBoxLayout()
+        backup_btn = QPushButton("Create Backup Now")
+        backup_btn.setProperty("variant", "primary")
+        backup_btn.clicked.connect(self._backup_db)
+        restore_btn = QPushButton("Restore from Backup...")
+        restore_btn.clicked.connect(self._restore_db)
+        backup_row.addWidget(backup_btn)
+        backup_row.addWidget(restore_btn)
+        backup_row.addStretch()
+        backup_card.body_layout.addLayout(backup_row)
+        layout.addWidget(backup_card)
+        layout.addStretch()
+
+        scroll.setWidget(container)
+        outer.addWidget(scroll)
+
+    def load_settings(self) -> None:
+        s = self.db.get_settings()
+        self.store_name_edit.setText(s.get("store_name", "SS AUTO SPARE PARTS"))
+        self.store_address_edit.setText(s.get("store_address", ""))
+        self.store_phone_edit.setText(s.get("store_phone", ""))
+        self.store_gstin_edit.setText(s.get("store_gstin", ""))
+        self.currency_edit.setText(s.get("currency_symbol", "₹"))
+        self.tax_spin.setValue(float(s.get("tax_percent", "18.0") or 0.0))
+        self.footer_edit.setText(s.get("receipt_footer", ""))
+
+        self.wedge_global_cb.setChecked(s.get("wedge_global_capture", "1") == "1")
+        self.beep_cb.setChecked(s.get("beep_on_scan", "1") == "1")
+        self.serial_auto_cb.setChecked(s.get("serial_autoconnect", "0") == "1")
+        self.serial_baud_combo.setCurrentText(s.get("serial_baudrate", "9600"))
+        self.cam_idx_spin.setValue(int(s.get("camera_index", "0") or 0))
+
+        self.serial_port_combo.clear()
+        self.serial_port_combo.addItem("(None)", "")
+        for port in list_serial_ports():
+            self.serial_port_combo.addItem(f"{port['device']} - {port['description']}", port["device"])
+        saved_port = s.get("serial_port", "")
+        idx = self.serial_port_combo.findData(saved_port)
+        if idx >= 0:
+            self.serial_port_combo.setCurrentIndex(idx)
+        self.refresh_password_status()
+
+    def refresh_password_status(self) -> None:
+        has_pw = self.db.has_profit_reset_password()
+        if has_pw:
+            self.pw_status_lbl.setText("Configured (required before resetting Today's Profit)")
+            self.pw_status_lbl.setStyleSheet("color: #059669; font-weight: 600;")
+            self.current_pw_edit.setEnabled(True)
+        else:
+            self.pw_status_lbl.setText("Not set yet — configure a password below")
+            self.pw_status_lbl.setStyleSheet("color: #B45309; font-weight: 600;")
+            self.current_pw_edit.setEnabled(False)
+            self.current_pw_edit.clear()
+
+    def _update_profit_password(self) -> None:
+        new_pw = self.new_pw_edit.text()
+        confirm_pw = self.confirm_pw_edit.text()
+        if new_pw != confirm_pw:
+            QMessageBox.warning(self, "Password Mismatch", "New password and confirmation do not match.")
+            return
+        try:
+            self.db.set_profit_reset_password(
+                new_pw,
+                current_password=self.current_pw_edit.text() if self.db.has_profit_reset_password() else None,
+            )
+        except ValueError as exc:
+            QMessageBox.warning(self, "Password Error", str(exc))
+            return
+
+        self.current_pw_edit.clear()
+        self.new_pw_edit.clear()
+        self.confirm_pw_edit.clear()
+        self.refresh_password_status()
+        QMessageBox.information(self, "Password Updated", "Profit Reset password has been saved securely.")
+
+    def save_settings(self) -> None:
+        updates = {
+            "store_name": self.store_name_edit.text().strip() or "SS AUTO SPARE PARTS",
+            "store_address": self.store_address_edit.text().strip(),
+            "store_phone": self.store_phone_edit.text().strip(),
+            "store_gstin": self.store_gstin_edit.text().strip(),
+            "currency_symbol": self.currency_edit.text().strip() or "₹",
+            "tax_percent": f"{self.tax_spin.value():.2f}",
+            "receipt_footer": self.footer_edit.text().strip(),
+            "wedge_global_capture": "1" if self.wedge_global_cb.isChecked() else "0",
+            "beep_on_scan": "1" if self.beep_cb.isChecked() else "0",
+            "serial_port": str(self.serial_port_combo.currentData() or ""),
+            "serial_baudrate": self.serial_baud_combo.currentText(),
+            "serial_autoconnect": "1" if self.serial_auto_cb.isChecked() else "0",
+            "camera_index": str(self.cam_idx_spin.value()),
+        }
+        self.db.update_settings(updates)
+        self.settings_saved.emit()
+        QMessageBox.information(self, "Settings Saved", "Store and scanner settings have been updated.")
+
+    def _backup_db(self) -> None:
+        path = self.db.backup_database()
+        QMessageBox.information(self, "Backup Created", f"Database backed up to:\n{path}")
+
+    def _restore_db(self) -> None:
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Database Backup",
+            str(BACKUP_DIR),
+            "SQLite Databases (*.db)",
+        )
+        if not file_path:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Confirm Restore",
+            "Restoring a backup will overwrite current data (a safety backup will be taken first).\nContinue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.db.restore_database(file_path)
+            self.settings_saved.emit()
+            QMessageBox.information(self, "Restored", "Database restored successfully.")

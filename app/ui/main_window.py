@@ -1,0 +1,459 @@
+"""Redesigned Main Window with modern sidebar navigation and unified barcode routing."""
+
+from __future__ import annotations
+
+import os
+
+from PySide6.QtCore import QSize, QTimer, Qt
+from PySide6.QtGui import QCloseEvent
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QStackedWidget,
+    QStatusBar,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.barcode_service import (
+    CameraScannerWorker,
+    GlobalWedgeFilter,
+    SerialScannerWorker,
+    normalize_scanned_barcode,
+    play_scan_beep,
+)
+from app.config import APP_NAME, APP_SUBTITLE, APP_VERSION
+from app.database import DatabaseManager
+from app.ui.billing_tab import BillingTab
+from app.ui.dashboard_tab import DashboardTab
+from app.ui.inventory_tab import InventoryTab
+from app.ui.part_dialog import PartDialog
+from app.ui.scan_tab import ScanTab
+from app.ui.settings_tab import SettingsTab
+from app.ui.theme import NAV_ICONS, get_brand_icon, get_brand_pixmap, make_svg_icon
+from app.ui.updates_tab import UpdatesTab
+from app.updater import launch_restart
+
+
+class MainWindow(QMainWindow):
+    """Primary desktop window with sidebar navigation, scanner hub, and store pages."""
+
+    def __init__(self, db: DatabaseManager) -> None:
+        super().__init__()
+        self.db = db
+        self.serial_worker: SerialScannerWorker | None = None
+        self.camera_worker: CameraScannerWorker | None = None
+
+        self.setWindowTitle(f"{APP_NAME} — {APP_SUBTITLE}")
+        self.setWindowIcon(get_brand_icon())
+        self.resize(1380, 860)
+        self.setMinimumSize(1100, 700)
+
+        self._nav_buttons: list[tuple[QPushButton, str, str, str]] = []
+        self._pending_update_manifest = None
+        self._build_ui()
+        self._setup_global_wedge()
+        self._apply_settings()
+        self._maybe_autoconnect_serial()
+        if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            QTimer.singleShot(2000, self.updates_tab.start_background_update_check)
+
+    def _build_ui(self) -> None:
+        root = QWidget()
+        root_layout = QHBoxLayout(root)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        # ---- Left Sidebar ----
+        sidebar = QFrame()
+        sidebar.setObjectName("Sidebar")
+        sidebar.setFixedWidth(248)
+        side_layout = QVBoxLayout(sidebar)
+        side_layout.setContentsMargins(14, 18, 14, 16)
+        side_layout.setSpacing(6)
+
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(10)
+        logo_lbl = QLabel()
+        logo_lbl.setPixmap(get_brand_pixmap(38))
+        logo_lbl.setFixedSize(38, 38)
+
+        brand_text_col = QVBoxLayout()
+        brand_text_col.setSpacing(1)
+        self.store_title_lbl = QLabel(self.db.get_setting("store_name", APP_NAME))
+        self.store_title_lbl.setObjectName("BrandTitle")
+        self.store_title_lbl.setWordWrap(True)
+        sub_lbl = QLabel("Inventory && Barcode POS")
+        sub_lbl.setObjectName("BrandSub")
+        brand_text_col.addWidget(self.store_title_lbl)
+        brand_text_col.addWidget(sub_lbl)
+
+        brand_row.addWidget(logo_lbl)
+        brand_row.addLayout(brand_text_col, 1)
+        side_layout.addLayout(brand_row)
+        side_layout.addSpacing(14)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setStyleSheet("background-color: #1F2937; max-height: 1px; border: none;")
+        side_layout.addWidget(sep)
+        side_layout.addSpacing(8)
+
+        # Pages
+        self.stack = QStackedWidget()
+        self.dashboard_tab = DashboardTab(self.db)
+        self.inventory_tab = InventoryTab(self.db)
+        self.scan_tab = ScanTab(self.db)
+        self.billing_tab = BillingTab(self.db)
+        self.updates_tab = UpdatesTab(self.db)
+        self.settings_tab = SettingsTab(self.db)
+
+        nav_specs = [
+            ("Dashboard", "Overview, low stock & daily profit", "dashboard", self.dashboard_tab),
+            ("Parts Catalog", "Manage spare parts, racks & stock levels", "inventory", self.inventory_tab),
+            ("Barcode Scanner", "USB Wedge, Serial COM & Camera scan", "scan", self.scan_tab),
+            ("Billing && POS", "Scan to cart, receipts & recent invoices", "billing", self.billing_tab),
+            ("Updates", "Online & USB offline updates", "updates", self.updates_tab),
+            ("Settings", "Store info, scanner defaults & security", "settings", self.settings_tab),
+        ]
+
+        self._nav_group = QButtonGroup(self)
+        self._nav_group.setExclusive(True)
+
+        for idx, (label, subtitle, icon_key, page) in enumerate(nav_specs):
+            self.stack.addWidget(page)
+            btn = QPushButton(label)
+            btn.setObjectName("NavButton")
+            btn.setCheckable(True)
+            btn.setIconSize(QSize(18, 18))
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._nav_group.addButton(btn, idx)
+            self._nav_buttons.append((btn, icon_key, label.replace("&&", "&"), subtitle))
+            side_layout.addWidget(btn)
+
+        self._nav_group.idClicked.connect(self._switch_page)
+        side_layout.addStretch()
+
+        # Sidebar bottom scanner status card
+        status_card = QFrame()
+        status_card.setObjectName("ScannerStatusCard")
+        status_card.setStyleSheet(
+            "QFrame#ScannerStatusCard { background-color: #1F2937; border: 1px solid #374151; border-radius: 10px; padding: 10px; }"
+        )
+        sc_layout = QVBoxLayout(status_card)
+        sc_layout.setContentsMargins(6, 4, 6, 4)
+        sc_layout.setSpacing(4)
+        sc_title = QLabel("SCANNER STATUS")
+        sc_title.setStyleSheet("color: #9CA3AF; font-size: 10px; font-weight: 700; letter-spacing: 0.8px;")
+        self.sidebar_wedge_lbl = QLabel("• USB Wedge: Ready")
+        self.sidebar_wedge_lbl.setStyleSheet("color: #34D399; font-size: 11.5px; font-weight: 500;")
+        self.sidebar_serial_lbl = QLabel("• Serial COM: Off")
+        self.sidebar_serial_lbl.setStyleSheet("color: #9CA3AF; font-size: 11.5px;")
+        self.sidebar_cam_lbl = QLabel("• Camera: Off")
+        self.sidebar_cam_lbl.setStyleSheet("color: #9CA3AF; font-size: 11.5px;")
+        sc_layout.addWidget(sc_title)
+        sc_layout.addWidget(self.sidebar_wedge_lbl)
+        sc_layout.addWidget(self.sidebar_serial_lbl)
+        sc_layout.addWidget(self.sidebar_cam_lbl)
+        side_layout.addWidget(status_card)
+
+        ver_lbl = QLabel(f"v{APP_VERSION}  •  SS Auto Spare Parts")
+        ver_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ver_lbl.setStyleSheet("color: #6B7280; font-size: 11px; margin-top: 4px;")
+        side_layout.addWidget(ver_lbl)
+
+        root_layout.addWidget(sidebar)
+
+        # ---- Right Main Area ----
+        right_panel = QWidget()
+        right_layout = QVBoxLayout(right_panel)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(0)
+
+        # Clean Top Bar
+        topbar = QFrame()
+        topbar.setObjectName("TopBar")
+        topbar.setFixedHeight(60)
+        tb_layout = QHBoxLayout(topbar)
+        tb_layout.setContentsMargins(22, 8, 22, 8)
+        tb_layout.setSpacing(12)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(1)
+        self.page_title_lbl = QLabel("Dashboard")
+        self.page_title_lbl.setObjectName("PageTitle")
+        self.page_sub_lbl = QLabel("Overview, low stock & daily profit")
+        self.page_sub_lbl.setObjectName("PageSub")
+        title_col.addWidget(self.page_title_lbl)
+        title_col.addWidget(self.page_sub_lbl)
+
+        quick_scan_btn = QPushButton("Quick Scan")
+        quick_scan_btn.clicked.connect(lambda: self._switch_page(2))
+        quick_bill_btn = QPushButton("New Bill")
+        quick_bill_btn.setProperty("variant", "primary")
+        quick_bill_btn.clicked.connect(lambda: self._switch_page(3))
+
+        tb_layout.addLayout(title_col, 1)
+        tb_layout.addWidget(quick_scan_btn)
+        tb_layout.addWidget(quick_bill_btn)
+        right_layout.addWidget(topbar)
+
+        # Padded content host
+        content_host = QWidget()
+        content_layout = QVBoxLayout(content_host)
+        content_layout.setContentsMargins(20, 18, 20, 16)
+        content_layout.setSpacing(12)
+
+        # Non-intrusive GitHub Update Notification Banner
+        self.update_banner = QFrame()
+        self.update_banner.setVisible(False)
+        self.update_banner.setStyleSheet(
+            "QFrame { background-color: #EFF6FF; border: 1px solid #93C5FD; border-radius: 10px; padding: 6px 12px; }"
+        )
+        ub_layout = QHBoxLayout(self.update_banner)
+        ub_layout.setContentsMargins(6, 4, 6, 4)
+        ub_layout.setSpacing(10)
+        self.update_banner_lbl = QLabel("A new update is available on GitHub.")
+        self.update_banner_lbl.setStyleSheet("color: #1E3A8A; font-weight: 600; font-size: 12.5px;")
+        ub_install_btn = QPushButton("Update Now && Restart")
+        ub_install_btn.setProperty("variant", "primary")
+        ub_install_btn.clicked.connect(self._on_banner_install_clicked)
+        ub_view_btn = QPushButton("Details")
+        ub_view_btn.clicked.connect(lambda: self._switch_page(4))
+        ub_skip_btn = QPushButton("Skip Version")
+        ub_skip_btn.clicked.connect(self._on_banner_skip_clicked)
+        ub_close_btn = QPushButton("Later")
+        ub_close_btn.clicked.connect(self.update_banner.hide)
+        ub_layout.addWidget(self.update_banner_lbl, 1)
+        ub_layout.addWidget(ub_view_btn)
+        ub_layout.addWidget(ub_skip_btn)
+        ub_layout.addWidget(ub_close_btn)
+        ub_layout.addWidget(ub_install_btn)
+        content_layout.addWidget(self.update_banner)
+
+        content_layout.addWidget(self.stack, 1)
+        right_layout.addWidget(content_host, 1)
+
+        root_layout.addWidget(right_panel, 1)
+        self.setCentralWidget(root)
+
+        status = QStatusBar()
+        self.setStatusBar(status)
+        status.showMessage("Ready — Scan a barcode anytime using USB wedge, Serial COM port, or Webcam.")
+
+        # Cross-page signals
+        self.inventory_tab.inventory_changed.connect(self._on_inventory_changed)
+        self.inventory_tab.send_parts_to_bill_requested.connect(self._send_parts_to_bill)
+        self.scan_tab.inventory_changed.connect(self._on_inventory_changed)
+        self.billing_tab.inventory_changed.connect(self._on_inventory_changed)
+        self.scan_tab.send_to_bill_requested.connect(self._send_barcode_to_bill)
+        self.settings_tab.settings_saved.connect(self._on_settings_saved)
+        self.dashboard_tab.password_configured.connect(self.settings_tab.refresh_password_status)
+        self.updates_tab.restart_requested.connect(self._restart_application)
+        self.updates_tab.update_available.connect(self._on_update_available)
+
+        # Hardware scanner signals
+        self.scan_tab.serial_connect_requested.connect(self.start_serial_scanner)
+        self.scan_tab.serial_disconnect_requested.connect(self.stop_serial_scanner)
+        self.scan_tab.camera_start_requested.connect(self.start_camera_scanner)
+        self.scan_tab.camera_stop_requested.connect(self.stop_camera_scanner)
+
+        self._switch_page(0)
+
+    def _switch_page(self, index: int) -> None:
+        if not (0 <= index < self.stack.count()):
+            return
+        self.stack.setCurrentIndex(index)
+        for idx, (btn, icon_key, title, subtitle) in enumerate(self._nav_buttons):
+            active = idx == index
+            btn.setChecked(active)
+            btn.setIcon(make_svg_icon(NAV_ICONS[icon_key], "#FFFFFF" if active else "#9CA3AF", 18))
+            if active:
+                self.page_title_lbl.setText(title)
+                self.page_sub_lbl.setText(subtitle)
+
+    @property
+    def page_count(self) -> int:
+        return self.stack.count()
+
+    def _setup_global_wedge(self) -> None:
+        self.wedge_filter = GlobalWedgeFilter(self)
+        self.wedge_filter.barcode_detected.connect(
+            lambda code: self._on_barcode_received(code, "wedge")
+        )
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self.wedge_filter)
+
+    def _apply_settings(self) -> None:
+        s = self.db.get_settings()
+        self.store_title_lbl.setText(s.get("store_name", APP_NAME))
+        self.wedge_filter.enabled = s.get("wedge_global_capture", "1") == "1"
+        self.billing_tab.tax_spin.setValue(float(s.get("tax_percent", "18.0") or 0.0))
+        self._refresh_scanner_pill()
+
+    def _maybe_autoconnect_serial(self) -> None:
+        s = self.db.get_settings()
+        if s.get("serial_autoconnect", "0") == "1" and s.get("serial_port"):
+            baud = int(s.get("serial_baudrate", "9600") or 9600)
+            self.start_serial_scanner(s["serial_port"], baud)
+
+    def _refresh_scanner_pill(self) -> None:
+        if self.wedge_filter.enabled:
+            self.sidebar_wedge_lbl.setText("• USB Wedge: Ready")
+            self.sidebar_wedge_lbl.setStyleSheet("color: #34D399; font-size: 11.5px; font-weight: 500;")
+        else:
+            self.sidebar_wedge_lbl.setText("• USB Wedge: Focused Only")
+            self.sidebar_wedge_lbl.setStyleSheet("color: #FBBF24; font-size: 11.5px;")
+
+        if self.serial_worker and self.serial_worker.isRunning():
+            self.sidebar_serial_lbl.setText(f"• Serial: {self.serial_worker.port}")
+            self.sidebar_serial_lbl.setStyleSheet("color: #34D399; font-size: 11.5px; font-weight: 500;")
+        else:
+            self.sidebar_serial_lbl.setText("• Serial COM: Off")
+            self.sidebar_serial_lbl.setStyleSheet("color: #9CA3AF; font-size: 11.5px;")
+
+        if self.camera_worker and self.camera_worker.isRunning():
+            self.sidebar_cam_lbl.setText(f"• Camera: #{self.camera_worker.camera_index}")
+            self.sidebar_cam_lbl.setStyleSheet("color: #34D399; font-size: 11.5px; font-weight: 500;")
+        else:
+            self.sidebar_cam_lbl.setText("• Camera: Off")
+            self.sidebar_cam_lbl.setStyleSheet("color: #9CA3AF; font-size: 11.5px;")
+
+    def _on_inventory_changed(self) -> None:
+        self.dashboard_tab.refresh()
+        self.inventory_tab.refresh()
+
+    def _on_settings_saved(self) -> None:
+        self._apply_settings()
+        self.dashboard_tab.refresh()
+        self.inventory_tab.refresh()
+        self.billing_tab.refresh_invoices()
+
+    def _send_barcode_to_bill(self, code: str) -> None:
+        self._switch_page(3)
+        self.billing_tab.add_barcode_to_cart(code, fallback_search=False)
+
+    def _send_parts_to_bill(self, parts: list) -> None:
+        self._switch_page(3)
+        self.billing_tab.add_multiple_parts_to_cart(parts)
+
+    # ---- Serial COM Scanner ----
+
+    def start_serial_scanner(self, port: str, baudrate: int) -> None:
+        self.stop_serial_scanner()
+        self.serial_worker = SerialScannerWorker(port=port, baudrate=baudrate, parent=self)
+        self.serial_worker.barcode_scanned.connect(self._on_barcode_received)
+        self.serial_worker.status_changed.connect(self._on_serial_status)
+        self.serial_worker.error_occurred.connect(
+            lambda msg: QMessageBox.warning(self, "Serial Scanner", msg)
+        )
+        self.serial_worker.start()
+
+    def stop_serial_scanner(self) -> None:
+        if self.serial_worker is not None:
+            self.serial_worker.stop()
+            self.serial_worker.wait(1500)
+            self.serial_worker = None
+        self.scan_tab.set_serial_status(False, "Disconnected")
+        self._refresh_scanner_pill()
+
+    def _on_serial_status(self, connected: bool, message: str) -> None:
+        self.scan_tab.set_serial_status(connected, message)
+        self._refresh_scanner_pill()
+        self.statusBar().showMessage(message, 4000)
+
+    # ---- Camera Scanner ----
+
+    def start_camera_scanner(self, camera_index: int) -> None:
+        self.stop_camera_scanner()
+        self.camera_worker = CameraScannerWorker(camera_index=camera_index, parent=self)
+        self.camera_worker.frame_ready.connect(self.scan_tab.update_camera_frame)
+        self.camera_worker.barcode_scanned.connect(self._on_barcode_received)
+        self.camera_worker.status_changed.connect(self._on_camera_status)
+        self.camera_worker.error_occurred.connect(
+            lambda msg: QMessageBox.warning(self, "Camera Scanner", msg)
+        )
+        self.camera_worker.start()
+
+    def stop_camera_scanner(self) -> None:
+        if self.camera_worker is not None:
+            self.camera_worker.stop()
+            self.camera_worker.wait(2000)
+            self.camera_worker = None
+        self.scan_tab.set_camera_status(False, "Off")
+        self._refresh_scanner_pill()
+
+    def _on_camera_status(self, active: bool, message: str) -> None:
+        self.scan_tab.set_camera_status(active, message)
+        self._refresh_scanner_pill()
+        self.statusBar().showMessage(message, 4000)
+
+    # ---- Unified Barcode Routing ----
+
+    def _on_barcode_received(self, code: str, source: str) -> None:
+        cleaned = normalize_scanned_barcode(code)
+        if not cleaned:
+            return
+
+        if self.db.get_setting("beep_on_scan", "1") == "1":
+            play_scan_beep()
+
+        active_modal = QApplication.activeModalWidget()
+        if isinstance(active_modal, PartDialog):
+            active_modal.set_scanned_barcode(cleaned)
+            self.statusBar().showMessage(f"Scanned '{cleaned}' into Part dialog ({source})", 4000)
+            return
+
+        current_page = self.stack.currentWidget()
+        self.statusBar().showMessage(f"Scanned '{cleaned}' via {source}", 4000)
+
+        if current_page is self.billing_tab:
+            self.billing_tab.add_barcode_to_cart(cleaned, fallback_search=False)
+        elif current_page is self.inventory_tab:
+            self.inventory_tab.search_edit.setText(cleaned)
+        else:
+            self._switch_page(2)
+            self.scan_tab.handle_barcode(cleaned, source=source)
+
+    def _on_update_available(self, manifest) -> None:
+        self._pending_update_manifest = manifest
+        self.update_banner_lbl.setText(
+            f"Update v{manifest.version} is available on GitHub (you are on v{APP_VERSION})."
+        )
+        self.update_banner.setVisible(True)
+        nav_btn, _, _, _ = self._nav_buttons[4]
+        nav_btn.setText("Updates (New)")
+
+    def _on_banner_install_clicked(self) -> None:
+        if self._pending_update_manifest is None:
+            return
+        self.update_banner.hide()
+        self._switch_page(4)
+        self.updates_tab.install_pending_manifest_and_restart(self._pending_update_manifest)
+
+    def _on_banner_skip_clicked(self) -> None:
+        if self._pending_update_manifest is not None:
+            self.db.update_settings(
+                {"skipped_update_version": self._pending_update_manifest.version}
+            )
+        self.update_banner.hide()
+
+    def _restart_application(self, swap_script_path: str) -> None:
+        self.stop_serial_scanner()
+        self.stop_camera_scanner()
+        launch_restart(swap_script_path)
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self.stop_serial_scanner()
+        self.stop_camera_scanner()
+        super().closeEvent(event)

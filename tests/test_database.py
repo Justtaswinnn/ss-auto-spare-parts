@@ -1,0 +1,274 @@
+"""Database unit tests for SS AUTO SPARE PARTS."""
+
+from pathlib import Path
+import pytest
+
+from app.database import DatabaseManager
+from app.models import CartItem, Part
+
+
+def test_parts_crud_and_lookup(tmp_path: Path) -> None:
+    db = DatabaseManager(tmp_path / "test.db")
+    part_id = db.add_part(
+        Part(
+            barcode="8901234567890",
+            part_number="BP-101",
+            name="Front Brake Pad Set",
+            category="Brakes",
+            brand="Bosch",
+            vehicle_compatibility="Swift 2020",
+            rack_location="A-1",
+            cost_price=650.0,
+            selling_price=950.0,
+            quantity=10,
+            min_stock=3,
+        )
+    )
+
+    by_barcode = db.get_part_by_barcode("8901234567890")
+    assert by_barcode is not None
+    assert by_barcode.id == part_id
+    assert by_barcode.name == "Front Brake Pad Set"
+
+    by_part_no = db.get_part_by_barcode("BP-101")
+    assert by_part_no is not None
+    assert by_part_no.id == part_id
+
+    by_part_no.selling_price = 990.0
+    by_part_no.quantity = 12
+    db.update_part(by_part_no)
+
+    updated = db.get_part_by_id(part_id)
+    assert updated is not None
+    assert updated.selling_price == 990.0
+    assert updated.quantity == 12
+
+    db.delete_part(part_id)
+    assert db.get_part_by_id(part_id) is None
+
+
+def test_stock_adjustments_and_low_stock(tmp_path: Path) -> None:
+    db = DatabaseManager(tmp_path / "test.db")
+    pid = db.add_part(
+        Part(barcode="SS000001", name="Oil Filter", quantity=5, min_stock=3)
+    )
+
+    after_in = db.adjust_stock(pid, 4, movement_type="IN", reference="PO-1")
+    assert after_in.quantity == 9
+    assert not after_in.is_low_stock
+
+    after_out = db.adjust_stock(pid, -6, movement_type="OUT", reference="ISSUE-1")
+    assert after_out.quantity == 3
+    assert after_out.is_low_stock
+
+    with pytest.raises(ValueError, match="Insufficient stock"):
+        db.adjust_stock(pid, -10, movement_type="OUT")
+
+    low_items = db.list_parts(low_stock_only=True)
+    assert len(low_items) == 1
+    assert low_items[0].id == pid
+
+
+def test_invoice_creation_deducts_stock_and_records_movement(tmp_path: Path) -> None:
+    db = DatabaseManager(tmp_path / "test.db")
+    pid = db.add_part(
+        Part(
+            barcode="1122334455",
+            part_number="SP-99",
+            name="Iridium Spark Plug",
+            cost_price=200.0,
+            selling_price=350.0,
+            quantity=8,
+            min_stock=2,
+        )
+    )
+
+    cart = [
+        CartItem(
+            part_id=pid,
+            barcode="1122334455",
+            part_number="SP-99",
+            name="Iridium Spark Plug",
+            unit_price=350.0,
+            quantity=3,
+            max_available=8,
+            discount_percent=10.0,
+        )
+    ]
+    invoice = db.create_invoice(
+        cart_items=cart,
+        customer_name="Rahul Motors",
+        customer_phone="9876543210",
+        vehicle_info="Baleno",
+        overall_discount_amount=45.0,
+        tax_percent=18.0,
+        payment_method="UPI",
+    )
+
+    # 3 * 350 * 0.9 = 945.00; 945 - 45 = 900.00; tax 18% = 162.00; grand = 1062.00
+    assert invoice.subtotal == 945.0
+    assert invoice.discount_amount == 45.0
+    assert invoice.tax_amount == 162.0
+    assert invoice.grand_total == 1062.0
+    assert len(invoice.items) == 1
+
+    part_after = db.get_part_by_id(pid)
+    assert part_after is not None
+    assert part_after.quantity == 5
+
+    summary = db.get_dashboard_summary()
+    assert summary["total_skus"] == 1
+    assert summary["today_invoices"] == 1
+    assert summary["today_sales"] == 1062.0
+
+    backup = db.backup_database(tmp_path / "backups")
+    assert backup.exists()
+
+
+def test_todays_profit_and_password_protected_reset(tmp_path: Path) -> None:
+    db = DatabaseManager(tmp_path / "profit.db")
+    pid = db.add_part(
+        Part(
+            barcode="PRF-001",
+            name="Brake Rotor",
+            cost_price=500.0,
+            selling_price=800.0,
+            quantity=10,
+        )
+    )
+
+    assert not db.has_profit_reset_password()
+    with pytest.raises(ValueError, match="No profit reset password"):
+        db.reset_todays_profit("1234")
+
+    db.set_profit_reset_password("secret99")
+    assert db.has_profit_reset_password()
+    assert db.verify_profit_reset_password("secret99")
+    assert not db.verify_profit_reset_password("wrong")
+
+    # Changing password requires current password
+    with pytest.raises(ValueError, match="Current password is incorrect"):
+        db.set_profit_reset_password("newpass1", current_password="wrong")
+    db.set_profit_reset_password("newpass1", current_password="secret99")
+
+    # Test sale #1: 2 * 800 = 1600 revenue, 2 * 500 = 1000 cost -> 600 profit
+    db.create_invoice(
+        [
+            CartItem(
+                part_id=pid,
+                barcode="PRF-001",
+                part_number="",
+                name="Brake Rotor",
+                unit_price=800.0,
+                quantity=2,
+                max_available=10,
+            )
+        ],
+        tax_percent=18.0,
+    )
+    summary = db.get_dashboard_summary()
+    assert summary["today_profit"] == 600.0
+
+    # Wrong password cannot reset
+    with pytest.raises(ValueError, match="Incorrect password"):
+        db.reset_todays_profit("badpass", note="Attempt")
+    assert db.get_dashboard_summary()["today_profit"] == 600.0
+
+    # Correct password resets Today's Profit to 0 and records history
+    prev = db.reset_todays_profit("newpass1", note="Finished testing")
+    assert prev == 600.0
+    after_reset = db.get_dashboard_summary()
+    assert after_reset["today_profit"] == 0.0
+    assert after_reset["profit_reset_at"] != ""
+
+    history = db.get_profit_reset_history()
+    assert len(history) == 1
+    assert history[0].previous_profit == 600.0
+    assert history[0].note == "Finished testing"
+
+    # Subsequent real sale after reset (even within same second) counts toward new Today's Profit
+    db.create_invoice(
+        [
+            CartItem(
+                part_id=pid,
+                barcode="PRF-001",
+                part_number="",
+                name="Brake Rotor",
+                unit_price=800.0,
+                quantity=1,
+                max_available=8,
+            )
+        ],
+        tax_percent=0.0,
+    )
+    assert db.get_dashboard_summary()["today_profit"] == 300.0
+
+
+def test_clear_recent_invoices_creates_backup_and_clears(tmp_path: Path) -> None:
+    db = DatabaseManager(tmp_path / "clear_inv.db")
+    pid = db.add_part(
+        Part(barcode="CLR-1", name="Oil Seal", cost_price=50.0, selling_price=120.0, quantity=6)
+    )
+    db.create_invoice(
+        [
+            CartItem(
+                part_id=pid,
+                barcode="CLR-1",
+                part_number="",
+                name="Oil Seal",
+                unit_price=120.0,
+                quantity=2,
+                max_available=6,
+            )
+        ]
+    )
+    assert len(db.list_invoices()) == 1
+
+    deleted = db.clear_recent_invoices()
+    assert deleted == 1
+    assert len(db.list_invoices()) == 0
+    # Backup created automatically inside tmp_path/backups
+    backups = list((tmp_path / "backups").glob("ss_auto_parts_backup_*.db"))
+    assert len(backups) >= 1
+    # Stock count remains unchanged (4 left)
+    part = db.get_part_by_id(pid)
+    assert part is not None
+    assert part.quantity == 4
+
+
+def test_bulk_stock_adjustment_and_bulk_delete(tmp_path: Path) -> None:
+    db = DatabaseManager(tmp_path / "bulk.db")
+    p1 = db.add_part(Part(barcode="BLK-1", name="Part One", quantity=10))
+    p2 = db.add_part(Part(barcode="BLK-2", name="Part Two", quantity=2))
+
+    # Bulk stock in +5 on both
+    updated = db.bulk_adjust_stock([p1, p2], 5, movement_type="IN", reference="BULK")
+    assert [p.quantity for p in updated] == [15, 7]
+
+    # Bulk stock out -10 fails and rolls back p1 atomically because p2 only has 7
+    with pytest.raises(ValueError, match="Insufficient stock for 'Part Two'"):
+        db.bulk_adjust_stock([p1, p2], -10, movement_type="OUT", reference="BULK")
+    assert db.get_part_by_id(p1).quantity == 15
+    assert db.get_part_by_id(p2).quantity == 7
+
+    # Bulk delete both
+    deleted = db.delete_parts([p1, p2])
+    assert deleted == 2
+    assert db.list_parts() == []
+
+
+def test_get_data_dir_fallback_when_app_root_readonly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.config as cfg
+
+    ro_root = tmp_path / "ProgramFilesApp"
+    ro_root.mkdir()
+    local_app = tmp_path / "LocalAppData"
+    monkeypatch.setattr(cfg, "get_app_root", lambda: ro_root)
+    monkeypatch.setattr(cfg, "_is_writable_dir", lambda _d: False)
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app))
+
+    data_dir = cfg.get_data_dir()
+    assert data_dir == local_app / "SS Auto Spare Parts" / "store_data"
+    assert data_dir.is_dir()
