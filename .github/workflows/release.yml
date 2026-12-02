@@ -43,7 +43,7 @@ jobs:
           }
           echo "version=$v" >> $env:GITHUB_OUTPUT
 
-      - name: Stamp version into app/config.py and installer.iss
+      - name: Stamp version into app/config.py, installer.iss, and updater.iss
         shell: pwsh
         run: |
           $v = "${{ steps.ver.outputs.version }}"
@@ -51,9 +51,13 @@ jobs:
           $cfg = $cfg -replace 'APP_VERSION\s*=\s*"[^"]+"', "APP_VERSION = `"$v`""
           Set-Content "app/config.py" $cfg -NoNewline -Encoding UTF8
 
-          $iss = Get-Content "installer.iss" -Raw
-          $iss = $iss -replace '#define MyAppVersion "[^"]+"', "#define MyAppVersion `"$v`""
-          Set-Content "installer.iss" $iss -NoNewline -Encoding UTF8
+          foreach ($issFile in @("installer.iss", "updater.iss")) {
+            if (Test-Path $issFile) {
+              $iss = Get-Content $issFile -Raw
+              $iss = $iss -replace '#define MyAppVersion "[^"]+"', "#define MyAppVersion `"$v`""
+              Set-Content $issFile $iss -NoNewline -Encoding UTF8
+            }
+          }
 
       - name: Run test suite
         shell: pwsh
@@ -102,14 +106,22 @@ jobs:
           print('Created', r'$zipPath')
           "
 
-      - name: Ensure Inno Setup 6 and build Windows Setup EXE
+      - name: Ensure Inno Setup 6 and build Windows Setup & Updater EXEs
         shell: pwsh
         run: |
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+            "${env:LocalAppData}\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
             choco install innosetup -y
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           }
           & $iscc "installer.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $iscc "updater.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item "installer_output\*.exe" "release_artifacts\"
 
       - name: Publish GitHub Release

@@ -17,7 +17,7 @@ def _run(cmd: list[str]) -> int:
 
 def main() -> int:
     cfg_path = ROOT / "app" / "config.py"
-    iss_path = ROOT / "installer.iss"
+    iss_paths = [ROOT / "installer.iss", ROOT / "updater.iss"]
 
     cfg_text = cfg_path.read_text(encoding="utf-8")
     match = re.search(r'APP_VERSION\s*=\s*"([^"]+)"', cfg_text)
@@ -40,15 +40,16 @@ def main() -> int:
     )
     cfg_path.write_text(cfg_updated, encoding="utf-8")
 
-    if iss_path.is_file():
-        iss_text = iss_path.read_text(encoding="utf-8")
-        iss_updated = re.sub(
-            r'#define MyAppVersion "[^"]+"',
-            f'#define MyAppVersion "{new_ver}"',
-            iss_text,
-            count=1,
-        )
-        iss_path.write_text(iss_updated, encoding="utf-8")
+    for iss_path in iss_paths:
+        if iss_path.is_file():
+            iss_text = iss_path.read_text(encoding="utf-8")
+            iss_updated = re.sub(
+                r'#define MyAppVersion "[^"]+"',
+                f'#define MyAppVersion "{new_ver}"',
+                iss_text,
+                count=1,
+            )
+            iss_path.write_text(iss_updated, encoding="utf-8")
 
     # Run tests first
     py = ROOT / ".venv" / "Scripts" / "python.exe"

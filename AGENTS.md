@@ -10,6 +10,7 @@ Windows desktop inventory, barcode scanning, POS billing, and A5 receipt printin
 - **Run app from source:** `.\.venv\Scripts\pythonw.exe main.py`
 - **Rebuild standalone EXE:** `build_exe.bat` (outputs to `dist\SS Auto Spare Parts\SS Auto Spare Parts.exe` while preserving `store_data\`)
 - **Build Windows installer:** `build_installer.bat` (uses `installer.iss` + Inno Setup 6 to output `installer_output\SS_Auto_Spare_Parts_Setup_v1.0.0.exe`)
+- **Build Windows updater:** `build_updater.bat` (uses `updater.iss` + Inno Setup 6 to output `installer_output\SS_Auto_Spare_Parts_Updater_v1.0.0.exe` and preserves `store_data\`)
 - **Publish GitHub release:** `publish_update.bat` (runs `scripts/release_to_github.py` to bump version, test, tag `vX.Y.Z`, and push so `.github/workflows/release.yml` builds & publishes the release)
 
 ## Project Structure
