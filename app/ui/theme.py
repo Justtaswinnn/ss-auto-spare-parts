@@ -6,7 +6,7 @@ from pathlib import Path
 import struct
 
 from PySide6.QtCore import QByteArray, QRectF, QSize, Qt
-from PySide6.QtGui import QIcon, QImage, QPainter, QPixmap
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
 from app.config import ASSETS_DIR
@@ -64,8 +64,27 @@ NAV_ICONS: dict[str, str] = {
 }
 
 
-def make_svg_icon(svg_inner: str, color: str = "#94A3B8", size: int = 20) -> QIcon:
-    """Render a crisp Lucide-style 24x24 SVG icon into a QIcon."""
+def make_blue_dot_icon(size: int = 12, color: str = "#2563EB") -> QIcon:
+    """Render a crisp anti-aliased blue indicator dot icon."""
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    margin = max(1.0, size * 0.14)
+    painter.setPen(QPen(QColor("#93C5FD"), max(0.8, size * 0.08)))
+    painter.setBrush(QColor(color))
+    painter.drawEllipse(QRectF(margin, margin, size - margin * 2, size - margin * 2))
+    painter.end()
+    return QIcon(pixmap)
+
+
+def make_svg_icon(
+    svg_inner: str,
+    color: str = "#94A3B8",
+    size: int = 20,
+    badge_dot: bool = False,
+) -> QIcon:
+    """Render a crisp Lucide-style 24x24 SVG icon into a QIcon with optional blue notification dot."""
     svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" '
         f'viewBox="0 0 24 24" fill="none" stroke="{color}" '
@@ -77,6 +96,12 @@ def make_svg_icon(svg_inner: str, color: str = "#94A3B8", size: int = 20) -> QIc
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     renderer.render(painter, QRectF(0, 0, size, size))
+    if badge_dot:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        dot_d = max(6.0, size * 0.38)
+        painter.setPen(QPen(QColor("#111827"), 1.3))
+        painter.setBrush(QColor("#3B82F6"))
+        painter.drawEllipse(QRectF(size - dot_d - 0.5, 0.5, dot_d, dot_d))
     painter.end()
     return QIcon(pixmap)
 

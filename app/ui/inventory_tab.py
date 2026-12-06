@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -27,6 +27,7 @@ from app.database import DatabaseManager
 from app.import_export import export_parts_csv, export_parts_xlsx, import_parts_from_file
 from app.models import Part
 from app.ui.part_dialog import PartDialog
+from app.ui.theme import make_blue_dot_icon
 from app.ui.widgets import SectionCard
 
 
@@ -34,12 +35,14 @@ class InventoryTab(QWidget):
     """Manage parts catalog, multi-select bulk stock/delete/bill actions, and CSV/Excel import-export."""
 
     inventory_changed = Signal()
+    new_badges_updated = Signal()
     send_parts_to_bill_requested = Signal(list)
 
     def __init__(self, db: DatabaseManager, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.db = db
         self._parts_cache: list[Part] = []
+        self._blue_dot_icon = make_blue_dot_icon(11, "#2563EB")
         self._updating_checks = False
         self._build_ui()
         self.refresh()
@@ -70,6 +73,9 @@ class InventoryTab(QWidget):
         self.low_stock_cb = QCheckBox("Low Stock Only")
         self.low_stock_cb.toggled.connect(self.refresh)
 
+        self.new_only_cb = QCheckBox("New Only")
+        self.new_only_cb.toggled.connect(self.refresh)
+
         self.add_btn = QPushButton("+ Add Part")
         self.add_btn.setProperty("variant", "primary")
         self.add_btn.clicked.connect(lambda: self.add_part())
@@ -88,6 +94,7 @@ class InventoryTab(QWidget):
         toolbar_layout.addWidget(self.search_edit, 2)
         toolbar_layout.addWidget(self.category_filter)
         toolbar_layout.addWidget(self.low_stock_cb)
+        toolbar_layout.addWidget(self.new_only_cb)
         toolbar_layout.addWidget(self.data_btn)
         toolbar_layout.addWidget(self.add_btn)
         toolbar_card.body_layout.addLayout(toolbar_layout)
@@ -107,6 +114,17 @@ class InventoryTab(QWidget):
             "background:#F3F4F6; color:#374151; border-radius:10px; "
             "padding:3px 10px; font-size:11.5px; font-weight:600;"
         )
+        self.new_badge_btn = QPushButton("0 New")
+        self.new_badge_btn.setIcon(make_blue_dot_icon(10, "#2563EB"))
+        self.new_badge_btn.setToolTip(
+            "Click to clear blue dots on selected new items (or all new items)"
+        )
+        self.new_badge_btn.setStyleSheet(
+            "background:#DBEAFE; color:#1D4ED8; border:1px solid #93C5FD; "
+            "border-radius:10px; padding:3px 10px; font-size:11.5px; font-weight:700;"
+        )
+        self.new_badge_btn.clicked.connect(self._mark_new_items_seen)
+        self.new_badge_btn.setVisible(False)
         self.edit_btn = QPushButton("Edit")
         self.edit_btn.clicked.connect(self.edit_selected_part)
         self.to_bill_btn = QPushButton("To Bill")
@@ -125,6 +143,7 @@ class InventoryTab(QWidget):
 
         catalog_card.add_header_widget(self.select_all_cb)
         catalog_card.add_header_widget(self.count_badge)
+        catalog_card.add_header_widget(self.new_badge_btn)
         catalog_card.add_header_widget(self.edit_btn)
         catalog_card.add_header_widget(self.to_bill_btn)
         catalog_card.add_header_widget(self.stock_in_btn)
@@ -169,6 +188,8 @@ class InventoryTab(QWidget):
         self.table.doubleClicked.connect(self._on_row_double_clicked)
         self.table.itemChanged.connect(self._on_item_changed)
         self.table.itemSelectionChanged.connect(self._update_selection_badge)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_row_context_menu)
         catalog_card.body_layout.addWidget(self.table, 1)
 
         layout.addWidget(catalog_card, 1)
@@ -191,7 +212,13 @@ class InventoryTab(QWidget):
             search=self.search_edit.text(),
             category=self.category_filter.currentText(),
             low_stock_only=self.low_stock_cb.isChecked(),
+            new_only=self.new_only_cb.isChecked(),
         )
+
+        new_part_tint = QColor("#EFF6FF")
+        new_name_color = QColor("#1E3A8A")
+        bold_font = QFont()
+        bold_font.setBold(True)
 
         self._updating_checks = True
         self.table.blockSignals(True)
@@ -210,6 +237,8 @@ class InventoryTab(QWidget):
                     else Qt.CheckState.Unchecked
                 )
                 chk_item.setData(Qt.ItemDataRole.UserRole, part.id)
+                if part.is_new:
+                    chk_item.setBackground(new_part_tint)
                 self.table.setItem(r, 0, chk_item)
 
                 qty_text = f"{part.quantity} (min {part.min_stock})"
@@ -232,6 +261,15 @@ class InventoryTab(QWidget):
                         item.setTextAlignment(
                             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
                         )
+                    if part.is_new:
+                        item.setBackground(new_part_tint)
+                        item.setToolTip(
+                            "New item added — edit or click 'Mark Seen' to clear the blue dot"
+                        )
+                        if offset == 3:
+                            item.setIcon(self._blue_dot_icon)
+                            item.setForeground(new_name_color)
+                            item.setFont(bold_font)
                     if part.is_low_stock and offset == 10:
                         item.setForeground(QColor("#DC2626"))
                     self.table.setItem(r, offset, item)
@@ -239,7 +277,56 @@ class InventoryTab(QWidget):
             self.table.blockSignals(False)
             self._updating_checks = False
 
+        self._update_new_badge()
         self._update_selection_badge()
+
+    def _update_new_badge(self) -> None:
+        new_count = self.db.count_new_parts()
+        if new_count > 0:
+            self.new_badge_btn.setText(f"{new_count} New • Mark Seen")
+            self.new_badge_btn.setVisible(True)
+        else:
+            self.new_badge_btn.setVisible(False)
+
+    def _mark_new_items_seen(self) -> None:
+        selected_new_ids = [
+            p.id for p in self.selected_parts() if p.id is not None and p.is_new
+        ]
+        if selected_new_ids:
+            self.db.mark_parts_seen(selected_new_ids)
+        else:
+            self.db.mark_parts_seen(None)
+        self.refresh()
+        self.new_badges_updated.emit()
+
+    def _show_row_context_menu(self, pos) -> None:
+        row = self.table.rowAt(pos.y())
+        if row < 0 or row >= len(self._parts_cache):
+            return
+        part = self._parts_cache[row]
+        menu = QMenu(self)
+        if part.is_new and part.id is not None:
+            clear_act = menu.addAction("Mark Blue Dot as Seen")
+            clear_act.triggered.connect(
+                lambda: (
+                    self.db.mark_parts_seen([part.id]),
+                    self.refresh(),
+                    self.new_badges_updated.emit(),
+                )
+            )
+            menu.addSeparator()
+        edit_act = menu.addAction("Edit Part Details")
+        edit_act.triggered.connect(lambda: self._open_edit_dialog(part))
+        if not menu.isEmpty():
+            menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def _open_edit_dialog(self, part: Part) -> None:
+        dlg = PartDialog(self.db, part=part, parent=self)
+        if dlg.exec():
+            if part.id is not None and part.is_new:
+                self.db.mark_parts_seen([part.id])
+            self.refresh()
+            self.inventory_changed.emit()
 
     def _checked_parts(self) -> list[Part]:
         checked: list[Part] = []
@@ -308,10 +395,7 @@ class InventoryTab(QWidget):
             return
         row = index.row()
         if 0 <= row < len(self._parts_cache):
-            dlg = PartDialog(self.db, part=self._parts_cache[row], parent=self)
-            if dlg.exec():
-                self.refresh()
-                self.inventory_changed.emit()
+            self._open_edit_dialog(self._parts_cache[row])
 
     def add_part(self, prefill_barcode: str = "") -> Part | None:
         dlg = PartDialog(self.db, prefill_barcode=prefill_barcode, parent=self)
@@ -334,10 +418,7 @@ class InventoryTab(QWidget):
                 "Please select only one part to edit its details (or double-click a row).",
             )
             return
-        dlg = PartDialog(self.db, part=parts[0], parent=self)
-        if dlg.exec():
-            self.refresh()
-            self.inventory_changed.emit()
+        self._open_edit_dialog(parts[0])
 
     def _send_selected_to_bill(self) -> None:
         parts = self.selected_parts()

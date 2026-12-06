@@ -64,7 +64,7 @@ class MainWindow(QMainWindow):
         self._maybe_autoconnect_serial()
         if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
             QTimer.singleShot(2000, self.updates_tab.start_background_update_check)
-            QTimer.singleShot(3500, self.sync_tab.start_background_sync)
+            QTimer.singleShot(450, self.sync_tab.start_background_sync)
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -257,6 +257,7 @@ class MainWindow(QMainWindow):
 
         # Cross-page signals
         self.inventory_tab.inventory_changed.connect(self._on_inventory_changed)
+        self.inventory_tab.new_badges_updated.connect(self._refresh_nav_badges)
         self.inventory_tab.send_parts_to_bill_requested.connect(self._send_parts_to_bill)
         self.scan_tab.inventory_changed.connect(self._on_inventory_changed)
         self.billing_tab.inventory_changed.connect(self._on_inventory_changed)
@@ -277,17 +278,55 @@ class MainWindow(QMainWindow):
 
         self._switch_page(0)
 
+    def _refresh_nav_badges(self) -> None:
+        new_count = self.db.count_new_parts()
+        current_idx = self.stack.currentIndex()
+        for idx, (btn, icon_key, title, subtitle) in enumerate(self._nav_buttons):
+            active = idx == current_idx
+            if icon_key == "inventory":
+                has_new = new_count > 0
+                btn.setIcon(
+                    make_svg_icon(
+                        NAV_ICONS[icon_key],
+                        "#FFFFFF" if active else "#9CA3AF",
+                        18,
+                        badge_dot=has_new,
+                    )
+                )
+                btn.setText(f"{title} ({new_count})" if has_new else title)
+                btn.setToolTip(
+                    f"{new_count} new item(s) added — review in Parts Catalog"
+                    if has_new
+                    else subtitle
+                )
+            elif icon_key == "updates" and self._pending_update_manifest is not None:
+                btn.setIcon(
+                    make_svg_icon(
+                        NAV_ICONS[icon_key],
+                        "#FFFFFF" if active else "#9CA3AF",
+                        18,
+                    )
+                )
+            else:
+                btn.setIcon(
+                    make_svg_icon(
+                        NAV_ICONS[icon_key],
+                        "#FFFFFF" if active else "#9CA3AF",
+                        18,
+                    )
+                )
+
     def _switch_page(self, index: int) -> None:
         if not (0 <= index < self.stack.count()):
             return
         self.stack.setCurrentIndex(index)
-        for idx, (btn, icon_key, title, subtitle) in enumerate(self._nav_buttons):
+        for idx, (btn, _icon_key, title, subtitle) in enumerate(self._nav_buttons):
             active = idx == index
             btn.setChecked(active)
-            btn.setIcon(make_svg_icon(NAV_ICONS[icon_key], "#FFFFFF" if active else "#9CA3AF", 18))
             if active:
                 self.page_title_lbl.setText(title)
                 self.page_sub_lbl.setText(subtitle)
+        self._refresh_nav_badges()
 
     @property
     def page_count(self) -> int:
@@ -340,6 +379,7 @@ class MainWindow(QMainWindow):
     def _on_inventory_changed(self) -> None:
         self.dashboard_tab.refresh()
         self.inventory_tab.refresh()
+        self._refresh_nav_badges()
         self.sync_tab.refresh_local_summary()
         self.sync_tab.schedule_debounced_push()
 
@@ -347,6 +387,7 @@ class MainWindow(QMainWindow):
         self._apply_settings()
         self.dashboard_tab.refresh()
         self.inventory_tab.refresh()
+        self._refresh_nav_badges()
         self.billing_tab.refresh_invoices()
         self.sync_tab.refresh_local_summary()
         self.sync_tab.schedule_debounced_push()
@@ -361,6 +402,7 @@ class MainWindow(QMainWindow):
         self._apply_settings()
         self.dashboard_tab.refresh()
         self.inventory_tab.refresh()
+        self._refresh_nav_badges()
         self.billing_tab.refresh_invoices()
         self.settings_tab.load_settings()
 

@@ -43,26 +43,34 @@ class SyncOutcome:
     summary_line: str
 
 
-def _build_headers(token: str, accept: str = "application/vnd.github+json") -> dict[str, str]:
+def _build_headers(
+    token: str,
+    accept: str = "application/vnd.github+json",
+    extra_headers: dict[str, str] | None = None,
+) -> dict[str, str]:
     clean_token = (token or "").strip()
     if not clean_token:
         raise ValueError("Please enter your GitHub Token first (needs 'gist' permission).")
-    return {
+    headers = {
         "User-Agent": "SS-Auto-Spare-Parts-Sync/1.0",
         "Accept": accept,
         "Authorization": f"Bearer {clean_token}",
         "X-GitHub-Api-Version": "2022-11-28",
     }
+    if extra_headers:
+        headers.update(extra_headers)
+    return headers
 
 
-def _github_request(
+def _github_request_meta(
     url: str,
     token: str,
     method: str = "GET",
     payload: dict[str, Any] | None = None,
+    extra_headers: dict[str, str] | None = None,
     timeout: float = 25.0,
-) -> Any:
-    headers = _build_headers(token)
+) -> tuple[Any, dict[str, str], int]:
+    headers = _build_headers(token, extra_headers=extra_headers)
     data: bytes | None = None
     if payload is not None:
         headers["Content-Type"] = "application/json; charset=utf-8"
@@ -72,8 +80,16 @@ def _github_request(
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=_get_ssl_context()) as resp:
             raw = resp.read().decode("utf-8")
-            return json.loads(raw) if raw.strip() else {}
+            raw_hdrs = getattr(resp, "headers", None)
+            resp_headers = (
+                {str(k).lower(): str(v) for k, v in raw_hdrs.items()}
+                if raw_hdrs is not None
+                else {}
+            )
+            return (json.loads(raw) if raw.strip() else {}), resp_headers, 200
     except urllib.error.HTTPError as exc:
+        if exc.code == 304:
+            return None, {}, 304
         if exc.code == 401:
             raise ValueError(
                 "GitHub rejected the token (401 Unauthorized). Check that your token is valid and not expired."
@@ -87,6 +103,17 @@ def _github_request(
                 "Sync Gist not found (404). Verify the Sync Gist ID and make sure both PCs use the same GitHub account token."
             ) from exc
         raise ValueError(f"GitHub Sync API error (HTTP {exc.code}): {exc.reason}") from exc
+
+
+def _github_request(
+    url: str,
+    token: str,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+    timeout: float = 25.0,
+) -> Any:
+    data, _, _ = _github_request_meta(url, token=token, method=method, payload=payload, timeout=timeout)
+    return data
 
 
 def _fetch_raw_url(raw_url: str, token: str, timeout: float = 30.0) -> str:
@@ -207,16 +234,31 @@ def _normalize_gist_id(gist_id_or_url: str) -> str:
     return raw
 
 
-def fetch_gist_snapshot(
+def fetch_gist_snapshot_conditional(
     token: str,
     gist_id: str,
+    if_none_match: str = "",
     timeout: float = 30.0,
-) -> tuple[dict[str, Any], str, bool]:
-    """Download and parse ss_auto_parts_sync.json from a GitHub Gist."""
+) -> tuple[dict[str, Any] | None, str, bool, str, bool]:
+    """
+    Download ss_auto_parts_sync.json with optional HTTP ETag conditional check.
+
+    Returns (snapshot, updated_at, is_public, etag, not_modified).
+    """
     clean_id = _normalize_gist_id(gist_id)
     if not clean_id:
         raise ValueError("Sync Gist ID is required.")
-    gist = _github_request(f"{GITHUB_GISTS_API}/{clean_id}", token=token, method="GET", timeout=timeout)
+    extra = {"If-None-Match": if_none_match.strip()} if if_none_match.strip() else None
+    gist, resp_headers, status_code = _github_request_meta(
+        f"{GITHUB_GISTS_API}/{clean_id}",
+        token=token,
+        method="GET",
+        extra_headers=extra,
+        timeout=timeout,
+    )
+    if status_code == 304:
+        return None, "", False, if_none_match.strip(), True
+
     files = gist.get("files") or {}
     file_obj = files.get(SYNC_GIST_FILENAME)
     if not isinstance(file_obj, dict):
@@ -236,16 +278,37 @@ def fetch_gist_snapshot(
         raise ValueError(f"Remote sync data is not valid JSON: {exc}") from exc
     if not isinstance(snapshot, dict) or not isinstance(snapshot.get("parts"), list):
         raise ValueError("Remote sync JSON is missing expected store data fields.")
-    return snapshot, str(gist.get("updated_at") or ""), bool(gist.get("public", False))
+    return (
+        snapshot,
+        str(gist.get("updated_at") or ""),
+        bool(gist.get("public", False)),
+        resp_headers.get("etag", ""),
+        False,
+    )
 
 
-def push_gist_snapshot(
+def fetch_gist_snapshot(
+    token: str,
+    gist_id: str,
+    timeout: float = 30.0,
+) -> tuple[dict[str, Any], str, bool]:
+    """Download and parse ss_auto_parts_sync.json from a GitHub Gist."""
+    snapshot, updated_at, is_public, _, _ = fetch_gist_snapshot_conditional(
+        token=token,
+        gist_id=gist_id,
+        timeout=timeout,
+    )
+    assert snapshot is not None
+    return snapshot, updated_at, is_public
+
+
+def _push_gist_with_etag(
     token: str,
     gist_id: str,
     snapshot: dict[str, Any],
     timeout: float = 35.0,
-) -> str:
-    """Upload the merged snapshot to the Private GitHub Gist and return new updated_at."""
+) -> tuple[str, str]:
+    """Upload the merged snapshot and return (updated_at, new_etag)."""
     clean_id = _normalize_gist_id(gist_id)
     if not clean_id:
         raise ValueError("Sync Gist ID is required.")
@@ -256,14 +319,25 @@ def push_gist_snapshot(
             }
         }
     }
-    updated = _github_request(
+    updated, resp_headers, _ = _github_request_meta(
         f"{GITHUB_GISTS_API}/{clean_id}",
         token=token,
         method="PATCH",
         payload=payload,
         timeout=timeout,
     )
-    return str(updated.get("updated_at") or "")
+    return str(updated.get("updated_at") or ""), resp_headers.get("etag", "")
+
+
+def push_gist_snapshot(
+    token: str,
+    gist_id: str,
+    snapshot: dict[str, Any],
+    timeout: float = 35.0,
+) -> str:
+    """Upload the merged snapshot to the Private GitHub Gist and return new updated_at."""
+    updated_at, _ = _push_gist_with_etag(token, gist_id, snapshot, timeout=timeout)
+    return updated_at
 
 
 def _format_sync_summary(stats: dict[str, Any], pushed: bool, created: bool = False) -> str:
@@ -309,6 +383,7 @@ def sync_database_with_gist(
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     local_before = db.export_sync_snapshot()
+    before_digest = snapshot_digest(local_before)
     if not clean_id:
         existing = list_sync_gists(clean_token, timeout=timeout)
         if existing:
@@ -327,6 +402,7 @@ def sync_database_with_gist(
                     "sync_gist_id": summary.gist_id,
                     "sync_last_at": now_str,
                     "sync_last_status": msg,
+                    "sync_last_digest": before_digest,
                 }
             )
             return SyncOutcome(
@@ -354,25 +430,71 @@ def sync_database_with_gist(
                 "On your main Store PC, click 'Create & Upload Private Sync' first."
             )
 
-    remote_snap, remote_updated_at, is_public = fetch_gist_snapshot(clean_token, clean_id, timeout=timeout)
+    cached_etag = db.get_setting("sync_last_etag", "").strip()
+    cached_digest = db.get_setting("sync_last_digest", "").strip()
+    use_etag = cached_etag if (cached_etag and cached_digest == before_digest) else ""
+
+    remote_snap, remote_updated_at, is_public, remote_etag, not_modified = fetch_gist_snapshot_conditional(
+        clean_token,
+        clean_id,
+        if_none_match=use_etag,
+        timeout=timeout,
+    )
+    if not_modified:
+        msg = "Up to date"
+        if db.get_setting("sync_last_status", "") != msg or db.get_setting("sync_gist_id", "") != clean_id:
+            db.update_settings(
+                {
+                    "sync_gist_id": clean_id,
+                    "sync_last_at": now_str,
+                    "sync_last_status": msg,
+                }
+            )
+        return SyncOutcome(
+            gist_id=clean_id,
+            status_text=msg,
+            pushed=False,
+            pulled_changes=False,
+            stats={
+                "parts_added": 0,
+                "parts_updated": 0,
+                "parts_deleted": 0,
+                "invoices_added": 0,
+                "invoices_deleted": 0,
+                "movements_added": 0,
+                "resets_added": 0,
+                "changed": False,
+            },
+            synced_at=now_str,
+            remote_updated_at="",
+            summary_line=msg,
+        )
+
+    assert remote_snap is not None
     if is_public:
         raise ValueError(
             "Security check blocked sync because that Gist is Public. "
             "Use a Secret (Private) Gist so parts, costs, and sales stay private."
         )
 
-    before_digest = snapshot_digest(local_before)
     remote_digest = snapshot_digest(remote_snap)
 
     if before_digest == remote_digest:
         msg = "Up to date"
-        db.update_settings(
-            {
-                "sync_gist_id": clean_id,
-                "sync_last_at": now_str,
-                "sync_last_status": msg,
-            }
-        )
+        settings_update = {
+            "sync_gist_id": clean_id,
+            "sync_last_at": now_str,
+            "sync_last_status": msg,
+            "sync_last_digest": before_digest,
+        }
+        if remote_etag:
+            settings_update["sync_last_etag"] = remote_etag
+        if (
+            db.get_setting("sync_last_status", "") != msg
+            or db.get_setting("sync_last_etag", "") != remote_etag
+            or db.get_setting("sync_last_digest", "") != before_digest
+        ):
+            db.update_settings(settings_update)
         return SyncOutcome(
             gist_id=clean_id,
             status_text=msg,
@@ -398,9 +520,17 @@ def sync_database_with_gist(
     after_digest = snapshot_digest(local_after)
 
     pushed = False
+    final_etag = remote_etag
     if after_digest != remote_digest:
-        remote_updated_at = push_gist_snapshot(clean_token, clean_id, local_after, timeout=timeout)
+        remote_updated_at, pushed_etag = _push_gist_with_etag(
+            clean_token,
+            clean_id,
+            local_after,
+            timeout=timeout,
+        )
         pushed = True
+        if pushed_etag:
+            final_etag = pushed_etag
 
     msg = _format_sync_summary(stats, pushed=pushed)
     db.update_settings(
@@ -408,6 +538,8 @@ def sync_database_with_gist(
             "sync_gist_id": clean_id,
             "sync_last_at": now_str,
             "sync_last_status": msg,
+            "sync_last_etag": final_etag,
+            "sync_last_digest": after_digest,
         }
     )
     return SyncOutcome(

@@ -55,7 +55,7 @@ ASSETS_DIR = get_resource_root() / "assets"
 
 APP_NAME = "SS AUTO SPARE PARTS"
 APP_SUBTITLE = "Inventory, Barcode & Billing System"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 DATA_DIR = get_data_dir()
 DB_PATH = DATA_DIR / "ss_auto_parts.db"
@@ -87,10 +87,12 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "sync_gist_id": "",
     "sync_device_name": "",
     "sync_device_id": "",
-    "sync_auto_enabled": "0",
-    "sync_interval_seconds": "60",
+    "sync_auto_enabled": "1",
+    "sync_interval_seconds": "3",
     "sync_last_at": "",
     "sync_last_status": "Not configured",
+    "sync_last_etag": "",
+    "sync_last_digest": "",
     "store_settings_updated_at": "",
 }
 

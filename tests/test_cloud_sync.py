@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import time
 from typing import Any
+import urllib.error
 
 from PySide6.QtWidgets import QApplication
 import pytest
@@ -62,22 +63,30 @@ class _FakeGistBackend:
             if gist is None:
                 raise RuntimeError("Unexpected 404 in fake backend")
             if method == "GET":
-                return gist
+                etag = f'"etag-{gist["updated_at"]}"'
+                if headers.get("if-none-match") == etag:
+                    raise urllib.error.HTTPError(url, 304, "Not Modified", {}, None)
+                return {"_body": gist, "_headers": {"ETag": etag}}
             if method == "PATCH":
                 body = json.loads(req.data.decode("utf-8"))
                 self.seq += 1
                 for fname, fdata in body.get("files", {}).items():
                     gist["files"][fname] = fdata
                 gist["updated_at"] = f"2026-12-02T10:00:{self.seq:02d}Z"
-                return gist
+                etag = f'"etag-{gist["updated_at"]}"'
+                return {"_body": gist, "_headers": {"ETag": etag}}
 
         raise AssertionError(f"Unhandled fake request: {method} {url}")
 
 
 class _FakeUrlopenResp:
     def __init__(self, payload: Any) -> None:
+        self.headers: dict[str, str] = {}
         if isinstance(payload, dict) and "_raw" in payload:
             self._bytes = payload["_raw"].encode("utf-8")
+        elif isinstance(payload, dict) and "_body" in payload:
+            self.headers = payload.get("_headers") or {}
+            self._bytes = json.dumps(payload["_body"]).encode("utf-8")
         else:
             self._bytes = json.dumps(payload).encode("utf-8")
 
@@ -284,9 +293,68 @@ def test_main_window_includes_cloud_sync_tab_offscreen(tmp_path: Path) -> None:
         assert win.page_count == 7
         assert win.sync_tab is not None
         assert win.top_sync_btn.text() == "Sync"
+        assert win.sync_tab.auto_sync_cb.isChecked() is True
+        assert win.sync_tab.interval_combo.currentData() == 3
+
+        pid = db.add_part(Part(barcode="UI-NEW-1", name="Brake Lever Kit", quantity=4))
+        win._on_inventory_changed()
+        assert db.count_new_parts() == 1
+        assert "(1)" in win._nav_buttons[1][0].text()
+        assert win.inventory_tab.new_badge_btn.isHidden() is False
+
+        win.inventory_tab.new_badge_btn.click()
+        assert db.count_new_parts() == 0
+        assert win._nav_buttons[1][0].text() == "Parts Catalog"
+        assert win.inventory_tab.new_badge_btn.isHidden() is True
+        assert db.get_part_by_id(pid).is_new is False
+
         win.sync_tab.device_name_edit.setText("Owner Laptop")
         win.sync_tab._save_form_settings()
         assert db.get_setting("sync_device_name") == "Owner Laptop"
     finally:
         win.close()
         app.processEvents()
+
+
+def test_new_item_badge_syncs_and_etag_304_short_circuits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _FakeGistBackend()
+    _install_fake_github(monkeypatch, backend)
+
+    pc1 = DatabaseManager(tmp_path / "pc1_new.db")
+    pc2 = DatabaseManager(tmp_path / "pc2_new.db")
+
+    pid = pc1.add_part(Part(barcode="NEW-1", part_number="PN-1", name="Clutch Lever", quantity=5))
+    assert pc1.count_new_parts() == 1
+    assert [p.id for p in pc1.list_parts(new_only=True)] == [pid]
+
+    pc1.mark_parts_seen([pid])
+    assert pc1.count_new_parts() == 0
+
+    out1 = sync_database_with_gist(pc1, token="ghp_test", create_if_missing=True)
+    assert out1.pushed is True
+
+    # Remote new part appears on PC2 with is_new=True even though PC1 cleared its badge
+    out2 = sync_database_with_gist(pc2, token="ghp_test", gist_id=out1.gist_id)
+    assert out2.stats["parts_added"] == 1
+    assert pc2.count_new_parts() == 1
+    pc2_part = pc2.get_part_by_barcode("NEW-1")
+    assert pc2_part is not None and pc2_part.is_new is True
+
+    # Subsequent poll uses ETag conditional GET -> 304 Not Modified without push/pull
+    not_mod = sync_database_with_gist(pc2, token="ghp_test", gist_id=out1.gist_id)
+    assert not_mod.pushed is False
+    assert not_mod.pulled_changes is False
+    assert not_mod.summary_line == "Up to date"
+
+    # When PC1 adds another part after timestamp advances, PC2 sees new ETag and marks only that part new
+    pc2.mark_parts_seen()
+    assert pc2.count_new_parts() == 0
+    time.sleep(1.05)
+    pc1.add_part(Part(barcode="NEW-2", part_number="PN-2", name="Brake Cable", quantity=3))
+    sync_database_with_gist(pc1, token="ghp_test", gist_id=out1.gist_id)
+    out2_pull = sync_database_with_gist(pc2, token="ghp_test", gist_id=out1.gist_id)
+    assert out2_pull.stats["parts_added"] == 1
+    assert pc2.count_new_parts() == 1
+    assert [p.barcode for p in pc2.list_parts(new_only=True)] == ["NEW-2"]

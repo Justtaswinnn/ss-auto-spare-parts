@@ -22,6 +22,7 @@ class Part:
     notes: str = ""
     created_at: str = ""
     updated_at: str = ""
+    is_new: bool = False
 
     @property
     def is_low_stock(self) -> bool:

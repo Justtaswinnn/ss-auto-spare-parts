@@ -99,6 +99,8 @@ class SyncTab(QWidget):
         self._sync_worker: _SyncWorker | None = None
         self._find_worker: _FindGistWorker | None = None
         self._silent_sync = False
+        self._pending_resync = False
+        self._pending_silent = True
 
         self._auto_timer = QTimer(self)
         self._auto_timer.timeout.connect(self.start_background_sync)
@@ -147,12 +149,13 @@ class SyncTab(QWidget):
 
         auto_row = QHBoxLayout()
         auto_row.setSpacing(12)
-        self.auto_sync_cb = QCheckBox("Auto-sync parts, stock && invoices automatically")
+        self.auto_sync_cb = QCheckBox("Instant auto-sync parts, stock && invoices across PCs")
         self.auto_sync_cb.toggled.connect(self._on_auto_sync_toggled)
         self.interval_combo = QComboBox()
+        self.interval_combo.addItem("Instant (Every 3 seconds)", 3)
+        self.interval_combo.addItem("Fast (Every 10 seconds)", 10)
         self.interval_combo.addItem("Every 30 seconds", 30)
         self.interval_combo.addItem("Every 1 minute", 60)
-        self.interval_combo.addItem("Every 2 minutes", 120)
         self.interval_combo.addItem("Every 5 minutes", 300)
         self.interval_combo.currentIndexChanged.connect(self._on_interval_changed)
         auto_row.addWidget(self.auto_sync_cb, 1)
@@ -274,15 +277,15 @@ class SyncTab(QWidget):
         status_text = s.get("sync_last_status", "Not configured") or "Not configured"
         self._set_status_badge(status_text, "#059669" if "Up to date" in status_text or "Pulled" in status_text or "Created" in status_text or "Uploaded" in status_text else "#4B5563")
 
-        auto_enabled = s.get("sync_auto_enabled", "0") == "1"
+        auto_enabled = s.get("sync_auto_enabled", "1") == "1"
         self.auto_sync_cb.blockSignals(True)
         self.auto_sync_cb.setChecked(auto_enabled)
         self.auto_sync_cb.blockSignals(False)
 
-        interval_sec = int(s.get("sync_interval_seconds", "60") or 60)
+        interval_sec = int(s.get("sync_interval_seconds", "3") or 3)
         idx = self.interval_combo.findData(interval_sec)
         self.interval_combo.blockSignals(True)
-        self.interval_combo.setCurrentIndex(idx if idx >= 0 else 1)
+        self.interval_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.interval_combo.blockSignals(False)
 
         self.refresh_local_summary()
@@ -292,7 +295,7 @@ class SyncTab(QWidget):
         token = self.token_edit.text().strip()
         gist_id = self.gist_id_edit.text().strip()
         device_name = self.device_name_edit.text().strip() or "Store PC"
-        interval_sec = int(self.interval_combo.currentData() or 60)
+        interval_sec = int(self.interval_combo.currentData() or 3)
         self.db.update_settings(
             {
                 "sync_device_name": device_name,
@@ -316,7 +319,7 @@ class SyncTab(QWidget):
             self.start_background_sync()
 
     def _on_interval_changed(self) -> None:
-        interval_sec = int(self.interval_combo.currentData() or 60)
+        interval_sec = int(self.interval_combo.currentData() or 3)
         self.db.update_settings({"sync_interval_seconds": str(interval_sec)})
         self._configure_auto_timer()
 
@@ -325,20 +328,20 @@ class SyncTab(QWidget):
             self._auto_timer.stop()
             return
         if self.auto_sync_cb.isChecked() and self.token_edit.text().strip() and self.gist_id_edit.text().strip():
-            interval_ms = max(15, int(self.interval_combo.currentData() or 60)) * 1000
+            interval_ms = max(3, int(self.interval_combo.currentData() or 3)) * 1000
             self._auto_timer.start(interval_ms)
         else:
             self._auto_timer.stop()
 
     def schedule_debounced_push(self) -> None:
-        """Queue a quick cloud sync shortly after local inventory or sales edits."""
+        """Queue an almost-instant cloud sync right after local inventory or sales edits."""
         if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
             return
         if not self.auto_sync_cb.isChecked():
             return
         if not self.token_edit.text().strip() or not self.gist_id_edit.text().strip():
             return
-        self._debounce_push_timer.start(4000)
+        self._debounce_push_timer.start(200)
 
     def start_background_sync(self) -> None:
         """Run a silent pull/merge/push sync when auto-sync and credentials are configured."""
@@ -362,10 +365,11 @@ class SyncTab(QWidget):
         for btn in (self.sync_now_btn, self.create_sync_btn, self.pull_sync_btn, self.find_gist_btn):
             btn.setEnabled(not busy)
 
-    def _set_status_badge(self, text: str, color: str) -> None:
+    def _set_status_badge(self, text: str, color: str, announce: bool = True) -> None:
         self.sync_status_lbl.setText(text)
         self.sync_status_lbl.setStyleSheet(f"color: {color}; font-weight: 600;")
-        self.sync_status_updated.emit(text)
+        if announce:
+            self.sync_status_updated.emit(text)
 
     def _append_log(self, message: str) -> None:
         stamp = datetime.now().strftime("%H:%M:%S")
@@ -416,8 +420,10 @@ class SyncTab(QWidget):
         QMessageBox.warning(self, "Auto-Find Failed", err)
 
     def start_sync(self, silent: bool = False, create_if_missing: bool = False) -> None:
-        """Launch a non-blocking pull/merge/push sync cycle."""
+        """Launch a non-blocking pull/merge/push sync cycle, queuing if already busy."""
         if self._sync_worker and self._sync_worker.isRunning():
+            self._pending_resync = True
+            self._pending_silent = self._pending_silent and silent
             return
         token, gist_id = self._save_form_settings()
         if not token:
@@ -445,7 +451,8 @@ class SyncTab(QWidget):
 
         self._silent_sync = silent
         self._set_busy(True)
-        self._set_status_badge("Syncing with Private GitHub Gist...", "#2563EB")
+        if not silent:
+            self._set_status_badge("Syncing with Private GitHub Gist...", "#2563EB")
         self._sync_worker = _SyncWorker(
             self.db,
             token=token,
@@ -460,17 +467,26 @@ class SyncTab(QWidget):
         self._set_busy(False)
         self.gist_id_edit.setText(outcome.gist_id)
         self.last_sync_lbl.setText(outcome.synced_at)
-        self._set_status_badge(outcome.summary_line, "#059669")
-        self._append_log(outcome.summary_line)
-        self.refresh_local_summary()
+        changed_or_manual = (not self._silent_sync) or outcome.pushed or outcome.pulled_changes
+        self._set_status_badge(outcome.summary_line, "#059669", announce=changed_or_manual)
+        if changed_or_manual:
+            self._append_log(outcome.summary_line)
+            self.refresh_local_summary()
         self._configure_auto_timer()
         if outcome.pulled_changes or outcome.stats.get("resets_added"):
             self.sync_data_changed.emit()
         if not self._silent_sync:
             QMessageBox.information(self, "Cloud Sync Complete", outcome.summary_line)
+        if self._pending_resync:
+            next_silent = self._pending_silent
+            self._pending_resync = False
+            self._pending_silent = True
+            QTimer.singleShot(50, lambda s=next_silent: self.start_sync(silent=s))
 
     def _on_sync_failed(self, err: str) -> None:
         self._set_busy(False)
+        self._pending_resync = False
+        self._pending_silent = True
         self._set_status_badge(f"Sync error: {err}", "#DC2626")
         self._append_log(f"ERROR: {err}")
         if not self._silent_sync:

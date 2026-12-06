@@ -71,7 +71,8 @@ class DatabaseManager:
                     min_stock INTEGER NOT NULL DEFAULT 2,
                     notes TEXT DEFAULT '',
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    is_new INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_parts_barcode ON parts(barcode);
@@ -169,6 +170,14 @@ class DatabaseManager:
                     )
                     """
                 )
+            part_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(parts)").fetchall()
+            }
+            if "is_new" not in part_cols:
+                conn.execute(
+                    "ALTER TABLE parts ADD COLUMN is_new INTEGER NOT NULL DEFAULT 0"
+                )
             self._ensure_sync_columns(conn)
 
     @staticmethod
@@ -198,10 +207,23 @@ class DatabaseManager:
 
     def _seed_default_settings(self) -> None:
         with self._connect() as conn:
+            migrated = conn.execute(
+                "SELECT value FROM settings WHERE key = 'sync_instant_migrated_v12'"
+            ).fetchone()
             for key, value in DEFAULT_SETTINGS.items():
                 conn.execute(
                     "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                     (key, value),
+                )
+            if migrated is None:
+                conn.execute(
+                    "UPDATE settings SET value = '1' WHERE key = 'sync_auto_enabled'"
+                )
+                conn.execute(
+                    "UPDATE settings SET value = '3' WHERE key = 'sync_interval_seconds'"
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES ('sync_instant_migrated_v12', '1')"
                 )
             default_manifest = DEFAULT_SETTINGS.get("update_manifest_url", "")
             if default_manifest:
@@ -241,6 +263,7 @@ class DatabaseManager:
             notes=row["notes"] or "",
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+            is_new=bool(row["is_new"]) if "is_new" in row.keys() else False,
         )
 
     # ---- Settings ----
@@ -307,19 +330,20 @@ class DatabaseManager:
         cleaned = (barcode or "").strip()
         return cleaned if cleaned else None
 
-    def add_part(self, part: Part) -> int:
+    def add_part(self, part: Part, mark_new: bool = True) -> int:
         now = self._now_iso()
         barcode_val = self._normalize_barcode(part.barcode)
         part_uuid = self._new_sync_uuid()
+        is_new_flag = 1 if (mark_new or part.is_new) else 0
         with self._connect() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO parts (
                     barcode, part_number, name, category, brand,
                     vehicle_compatibility, rack_location, cost_price,
-                    selling_price, quantity, min_stock, notes, created_at, updated_at, sync_uuid
+                    selling_price, quantity, min_stock, notes, created_at, updated_at, sync_uuid, is_new
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     barcode_val,
@@ -337,6 +361,7 @@ class DatabaseManager:
                     now,
                     now,
                     part_uuid,
+                    is_new_flag,
                 ),
             )
             part_id = int(cursor.lastrowid)
@@ -451,6 +476,7 @@ class DatabaseManager:
         search: str = "",
         category: str = "All",
         low_stock_only: bool = False,
+        new_only: bool = False,
     ) -> list[Part]:
         query = "SELECT * FROM parts WHERE 1=1"
         params: list[object] = []
@@ -466,11 +492,33 @@ class DatabaseManager:
             params.append(category)
         if low_stock_only:
             query += " AND quantity <= min_stock"
-        query += " ORDER BY name COLLATE NOCASE ASC"
+        if new_only:
+            query += " AND is_new = 1"
+        query += " ORDER BY is_new DESC, name COLLATE NOCASE ASC"
 
         with self._connect() as conn:
             rows = conn.execute(query, params).fetchall()
         return [self._row_to_part(row) for row in rows]
+
+    def count_new_parts(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM parts WHERE is_new = 1").fetchone()
+        return int(row["cnt"] or 0)
+
+    def mark_parts_seen(self, part_ids: list[int] | None = None) -> int:
+        with self._connect() as conn:
+            if part_ids is None:
+                cur = conn.execute("UPDATE parts SET is_new = 0 WHERE is_new != 0")
+                return int(cur.rowcount)
+            unique_ids = [int(pid) for pid in dict.fromkeys(part_ids)]
+            if not unique_ids:
+                return 0
+            placeholders = ",".join("?" for _ in unique_ids)
+            cur = conn.execute(
+                f"UPDATE parts SET is_new = 0 WHERE id IN ({placeholders}) AND is_new != 0",
+                unique_ids,
+            )
+            return int(cur.rowcount)
 
     def get_categories(self) -> list[str]:
         with self._connect() as conn:
@@ -1390,9 +1438,9 @@ class DatabaseManager:
                         barcode, part_number, name, category, brand,
                         vehicle_compatibility, rack_location, cost_price,
                         selling_price, quantity, min_stock, notes,
-                        created_at, updated_at, sync_uuid
+                        created_at, updated_at, sync_uuid, is_new
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                     """,
                     (
                         r_bc,
