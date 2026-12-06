@@ -43,7 +43,7 @@ jobs:
           }
           echo "version=$v" >> $env:GITHUB_OUTPUT
 
-      - name: Stamp version into app/config.py, installer.iss, and updater.iss
+      - name: Stamp version into app/config.py and packaging Inno scripts
         shell: pwsh
         run: |
           $v = "${{ steps.ver.outputs.version }}"
@@ -51,7 +51,7 @@ jobs:
           $cfg = $cfg -replace 'APP_VERSION\s*=\s*"[^"]+"', "APP_VERSION = `"$v`""
           Set-Content "app/config.py" $cfg -NoNewline -Encoding UTF8
 
-          foreach ($issFile in @("installer.iss", "updater.iss")) {
+          foreach ($issFile in @("packaging/installer.iss", "packaging/updater.iss")) {
             if (Test-Path $issFile) {
               $iss = Get-Content $issFile -Raw
               $iss = $iss -replace '#define MyAppVersion "[^"]+"', "#define MyAppVersion `"$v`""
@@ -118,9 +118,9 @@ jobs:
             choco install innosetup -y
             $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           }
-          & $iscc "installer.iss"
+          & $iscc "packaging\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $iscc "updater.iss"
+          & $iscc "packaging\updater.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item "installer_output\*.exe" "release_artifacts\"
 

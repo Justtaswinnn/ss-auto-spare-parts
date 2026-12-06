@@ -22,3 +22,7 @@ store_data/
 Thumbs.db
 Desktop.ini
 *.lnk
+
+# Local developer scripts & assistant notes
+AGENTS.md
+*.bat

@@ -8,7 +8,7 @@
 #define MyAppPublisher "SS AUTO SPARE PARTS"
 #define MyAppExeName "SS Auto Spare Parts.exe"
 #ifndef SourceDir
-  #define SourceDir "dist\SS Auto Spare Parts"
+  #define SourceDir "..\dist\SS Auto Spare Parts"
 #endif
 
 [Setup]
@@ -24,9 +24,9 @@ DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
-OutputDir=installer_output
+OutputDir=..\installer_output
 OutputBaseFilename=SS_Auto_Spare_Parts_Updater_v{#MyAppVersion}
-SetupIconFile=assets\app_icon.ico
+SetupIconFile=..\assets\app_icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2
 SolidCompression=yes
