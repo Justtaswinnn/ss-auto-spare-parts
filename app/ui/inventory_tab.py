@@ -150,7 +150,7 @@ class InventoryTab(QWidget):
         catalog_card.add_header_widget(self.stock_out_btn)
         catalog_card.add_header_widget(self.delete_btn)
 
-        self.table = QTableWidget(0, 11)
+        self.table = QTableWidget(0, 12)
         self.table.setHorizontalHeaderLabels(
             [
                 "",
@@ -163,7 +163,8 @@ class InventoryTab(QWidget):
                 "Rack / Bin",
                 "Cost",
                 "Sell Price",
-                "Qty (Min)",
+                "Avail Qty",
+                "Min Qty",
             ]
         )
         header = self.table.horizontalHeader()
@@ -171,20 +172,22 @@ class InventoryTab(QWidget):
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
         self.table.setColumnWidth(0, 36)
-        self.table.setColumnWidth(1, 104)
-        self.table.setColumnWidth(2, 86)
-        self.table.setColumnWidth(4, 102)
-        self.table.setColumnWidth(5, 86)
-        self.table.setColumnWidth(7, 76)
+        self.table.setColumnWidth(1, 102)
+        self.table.setColumnWidth(2, 84)
+        self.table.setColumnWidth(4, 100)
+        self.table.setColumnWidth(5, 84)
+        self.table.setColumnWidth(7, 82)
         self.table.setColumnWidth(8, 76)
-        self.table.setColumnWidth(9, 80)
-        self.table.setColumnWidth(10, 102)
+        self.table.setColumnWidth(9, 86)
+        self.table.setColumnWidth(10, 88)
+        self.table.setColumnWidth(11, 78)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(36)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
+        self.table.setWordWrap(False)
         self.table.doubleClicked.connect(self._on_row_double_clicked)
         self.table.itemChanged.connect(self._on_item_changed)
         self.table.itemSelectionChanged.connect(self._update_selection_badge)
@@ -241,7 +244,6 @@ class InventoryTab(QWidget):
                     chk_item.setBackground(new_part_tint)
                 self.table.setItem(r, 0, chk_item)
 
-                qty_text = f"{part.quantity} (min {part.min_stock})"
                 row_vals = [
                     part.barcode or "-",
                     part.part_number or "-",
@@ -252,12 +254,13 @@ class InventoryTab(QWidget):
                     part.rack_location or "-",
                     f"{currency}{part.cost_price:.2f}",
                     f"{currency}{part.selling_price:.2f}",
-                    qty_text,
+                    str(part.quantity),
+                    str(part.min_stock),
                 ]
                 for offset, val in enumerate(row_vals, start=1):
                     item = QTableWidgetItem(val)
                     item.setData(Qt.ItemDataRole.UserRole, part.id)
-                    if offset in (8, 9, 10):
+                    if offset in (8, 9, 10, 11):
                         item.setTextAlignment(
                             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
                         )
@@ -272,6 +275,9 @@ class InventoryTab(QWidget):
                             item.setFont(bold_font)
                     if part.is_low_stock and offset == 10:
                         item.setForeground(QColor("#DC2626"))
+                        item.setFont(bold_font)
+                    elif offset == 11:
+                        item.setForeground(QColor("#6B7280"))
                     self.table.setItem(r, offset, item)
         finally:
             self.table.blockSignals(False)

@@ -55,7 +55,7 @@ ASSETS_DIR = get_resource_root() / "assets"
 
 APP_NAME = "SS AUTO SPARE PARTS"
 APP_SUBTITLE = "Inventory, Barcode & Billing System"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 
 DATA_DIR = get_data_dir()
 DB_PATH = DATA_DIR / "ss_auto_parts.db"

@@ -296,8 +296,15 @@ def test_main_window_includes_cloud_sync_tab_offscreen(tmp_path: Path) -> None:
         assert win.sync_tab.auto_sync_cb.isChecked() is True
         assert win.sync_tab.interval_combo.currentData() == 3
 
-        pid = db.add_part(Part(barcode="UI-NEW-1", name="Brake Lever Kit", quantity=4))
+        pid = db.add_part(
+            Part(barcode="UI-NEW-1", name="Brake Lever Kit", quantity=4, min_stock=7)
+        )
         win._on_inventory_changed()
+        assert win.inventory_tab.table.columnCount() == 12
+        assert win.inventory_tab.table.horizontalHeaderItem(10).text() == "Avail Qty"
+        assert win.inventory_tab.table.horizontalHeaderItem(11).text() == "Min Qty"
+        assert win.inventory_tab.table.item(0, 10).text() == "4"
+        assert win.inventory_tab.table.item(0, 11).text() == "7"
         assert db.count_new_parts() == 1
         assert "(1)" in win._nav_buttons[1][0].text()
         assert win.inventory_tab.new_badge_btn.isHidden() is False
