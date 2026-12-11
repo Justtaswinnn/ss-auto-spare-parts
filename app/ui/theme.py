@@ -5,11 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 import struct
 
-from PySide6.QtCore import QByteArray, QRectF, QSize, Qt
+from PySide6.QtCore import QByteArray, QDir, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
-from app.config import ASSETS_DIR
+from app.config import ASSETS_DIR, DATA_DIR
 
 # Crisp vector app icon: precision automotive gear + barcode bars on charcoal badge
 APP_ICON_SVG = """
@@ -174,7 +174,67 @@ def generate_icon_assets(target_dir: Path | None = None) -> tuple[Path, Path]:
         offset += len(blob)
 
     ico_path.write_bytes(header + b"".join(entries) + b"".join(payloads))
+    generate_indicator_assets(out_dir)
     return png_path, ico_path
+
+
+def generate_indicator_assets(target_dir: Path | None = None) -> tuple[Path, Path]:
+    """Generate crisp @2x PNG checkmark and radio-dot indicator icons for QSS."""
+    out_dir = (
+        Path(target_dir)
+        if target_dir
+        else (Path(__file__).resolve().parent.parent.parent / "assets")
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    check_path = out_dir / "checkbox_check.png"
+    radio_path = out_dir / "radio_dot.png"
+
+    check_img = QImage(32, 32, QImage.Format.Format_ARGB32_Premultiplied)
+    check_img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(check_img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(
+        QColor("#FFFFFF"),
+        3.6,
+        Qt.PenStyle.SolidLine,
+        Qt.PenCapStyle.RoundCap,
+        Qt.PenJoinStyle.RoundJoin,
+    )
+    p.setPen(pen)
+    p.drawLine(8, 17, 13, 22)
+    p.drawLine(13, 22, 24, 10)
+    p.end()
+    check_img.save(str(check_path), "PNG")
+
+    radio_img = QImage(32, 32, QImage.Format.Format_ARGB32_Premultiplied)
+    radio_img.fill(Qt.GlobalColor.transparent)
+    rp = QPainter(radio_img)
+    rp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    rp.setPen(Qt.PenStyle.NoPen)
+    rp.setBrush(QColor("#FFFFFF"))
+    rp.drawEllipse(QRectF(10.0, 10.0, 12.0, 12.0))
+    rp.end()
+    radio_img.save(str(radio_path), "PNG")
+
+    return check_path, radio_path
+
+
+def ensure_ui_assets() -> Path:
+    """Register the 'ui:' QDir search path so QSS indicator icons resolve reliably."""
+    if (ASSETS_DIR / "checkbox_check.png").is_file() and (ASSETS_DIR / "radio_dot.png").is_file():
+        asset_root = ASSETS_DIR
+    else:
+        asset_root = DATA_DIR / "ui_assets"
+        if not (asset_root / "checkbox_check.png").is_file() or not (asset_root / "radio_dot.png").is_file():
+            generate_indicator_assets(asset_root)
+    existing = QDir.searchPaths("ui")
+    resolved = str(asset_root)
+    if resolved not in existing:
+        QDir.addSearchPath("ui", resolved)
+    return asset_root
+
+
+ensure_ui_assets()
 
 
 APP_STYLESHEET = """
@@ -382,6 +442,62 @@ QCheckBox, QRadioButton {
     background: transparent;
     spacing: 8px;
     color: #374151;
+}
+QCheckBox:disabled, QRadioButton:disabled {
+    color: #9CA3AF;
+}
+QCheckBox::indicator, QTableWidget::indicator, QAbstractItemView::indicator {
+    width: 16px;
+    height: 16px;
+    border: 2px solid #4B5563;
+    border-radius: 4px;
+    background-color: #FFFFFF;
+}
+QCheckBox::indicator:hover, QTableWidget::indicator:hover, QAbstractItemView::indicator:hover {
+    border-color: #2563EB;
+    background-color: #EFF6FF;
+}
+QCheckBox::indicator:checked, QTableWidget::indicator:checked, QAbstractItemView::indicator:checked {
+    background-color: #2563EB;
+    border: 2px solid #1D4ED8;
+    image: url(ui:checkbox_check.png);
+}
+QCheckBox::indicator:checked:hover, QTableWidget::indicator:checked:hover, QAbstractItemView::indicator:checked:hover {
+    background-color: #1D4ED8;
+    border-color: #1E40AF;
+}
+QCheckBox::indicator:disabled, QTableWidget::indicator:disabled, QAbstractItemView::indicator:disabled {
+    border-color: #CBD5E1;
+    background-color: #F3F4F6;
+}
+QCheckBox::indicator:checked:disabled, QTableWidget::indicator:checked:disabled, QAbstractItemView::indicator:checked:disabled {
+    background-color: #93C5FD;
+    border-color: #93C5FD;
+    image: url(ui:checkbox_check.png);
+}
+QRadioButton::indicator {
+    width: 16px;
+    height: 16px;
+    border: 2px solid #4B5563;
+    border-radius: 10px;
+    background-color: #FFFFFF;
+}
+QRadioButton::indicator:hover {
+    border-color: #2563EB;
+    background-color: #EFF6FF;
+}
+QRadioButton::indicator:checked {
+    background-color: #2563EB;
+    border: 2px solid #1D4ED8;
+    image: url(ui:radio_dot.png);
+}
+QRadioButton::indicator:checked:hover {
+    background-color: #1D4ED8;
+    border-color: #1E40AF;
+}
+QRadioButton::indicator:disabled {
+    border-color: #CBD5E1;
+    background-color: #F3F4F6;
 }
 QLabel {
     background: transparent;

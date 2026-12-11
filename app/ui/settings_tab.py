@@ -31,6 +31,7 @@ class SettingsTab(QWidget):
     """Configure store details, barcode scanner preferences, profit password, and backups."""
 
     settings_saved = Signal()
+    password_updated = Signal()
 
     def __init__(self, db: DatabaseManager, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -218,6 +219,7 @@ class SettingsTab(QWidget):
         self.new_pw_edit.clear()
         self.confirm_pw_edit.clear()
         self.refresh_password_status()
+        self.password_updated.emit()
         QMessageBox.information(self, "Password Updated", "Profit Reset password has been saved securely.")
 
     def save_settings(self) -> None:

@@ -55,7 +55,7 @@ ASSETS_DIR = get_resource_root() / "assets"
 
 APP_NAME = "SS AUTO SPARE PARTS"
 APP_SUBTITLE = "Inventory, Barcode & Billing System"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 
 DATA_DIR = get_data_dir()
 DB_PATH = DATA_DIR / "ss_auto_parts.db"
@@ -104,6 +104,17 @@ SYNCABLE_STORE_SETTINGS_KEYS: tuple[str, ...] = (
     "currency_symbol",
     "tax_percent",
     "receipt_footer",
+)
+
+SYNCABLE_SETTINGS_KEYS: tuple[str, ...] = SYNCABLE_STORE_SETTINGS_KEYS + (
+    "profit_reset_password_hash",
+    "wedge_global_capture",
+    "beep_on_scan",
+    "serial_baudrate",
+    "update_manifest_url",
+    "auto_check_updates",
+    "skipped_update_version",
+    "sync_interval_seconds",
 )
 
 DEFAULT_CATEGORIES = [

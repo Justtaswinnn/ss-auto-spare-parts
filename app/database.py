@@ -17,6 +17,7 @@ from app.config import (
     BACKUP_DIR,
     DB_PATH,
     DEFAULT_SETTINGS,
+    SYNCABLE_SETTINGS_KEYS,
     SYNCABLE_STORE_SETTINGS_KEYS,
 )
 from app.models import (
@@ -240,6 +241,32 @@ class DatabaseManager:
                     "UPDATE settings SET value = ? WHERE key = ? AND TRIM(value) = ''",
                     (fallback_val, key),
                 )
+            store_ts_row = conn.execute(
+                "SELECT value FROM settings WHERE key = 'store_settings_updated_at'"
+            ).fetchone()
+            store_ts = str(store_ts_row["value"]).strip() if store_ts_row else ""
+            for key in SYNCABLE_SETTINGS_KEYS:
+                ts_key = f"sync_setting_ts_{key}"
+                has_ts = conn.execute(
+                    "SELECT value FROM settings WHERE key = ?", (ts_key,)
+                ).fetchone()
+                if has_ts is not None and str(has_ts["value"]).strip():
+                    continue
+                if key in SYNCABLE_STORE_SETTINGS_KEYS and store_ts:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                        (ts_key, store_ts),
+                    )
+                else:
+                    val_row = conn.execute(
+                        "SELECT value FROM settings WHERE key = ?", (key,)
+                    ).fetchone()
+                    cur_val = str(val_row["value"]) if val_row else DEFAULT_SETTINGS.get(key, "")
+                    if cur_val != DEFAULT_SETTINGS.get(key, ""):
+                        conn.execute(
+                            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                            (ts_key, "1970-01-01 00:00:01"),
+                        )
 
     @staticmethod
     def _now_iso() -> str:
@@ -285,12 +312,33 @@ class DatabaseManager:
 
     def update_settings(self, updates: dict[str, str]) -> None:
         payload = {k: str(v) for k, v in updates.items()}
-        if (
-            any(k in SYNCABLE_STORE_SETTINGS_KEYS for k in payload)
-            and "store_settings_updated_at" not in payload
-        ):
-            payload["store_settings_updated_at"] = self._now_iso()
+        now = self._now_iso()
+        syncable_keys_present = [k for k in payload if k in SYNCABLE_SETTINGS_KEYS]
         with self._connect() as conn:
+            changed_syncable: list[str] = []
+            if syncable_keys_present:
+                placeholders = ",".join("?" for _ in syncable_keys_present)
+                existing_rows = conn.execute(
+                    f"SELECT key, value FROM settings WHERE key IN ({placeholders})",
+                    syncable_keys_present,
+                ).fetchall()
+                existing_map = {str(r["key"]): str(r["value"]) for r in existing_rows}
+                for key in syncable_keys_present:
+                    old_val = existing_map.get(key, DEFAULT_SETTINGS.get(key, ""))
+                    if payload[key] != old_val:
+                        changed_syncable.append(key)
+
+            if (
+                any(k in SYNCABLE_STORE_SETTINGS_KEYS for k in changed_syncable)
+                and "store_settings_updated_at" not in payload
+            ):
+                payload["store_settings_updated_at"] = now
+
+            for key in changed_syncable:
+                ts_key = f"sync_setting_ts_{key}"
+                if ts_key not in payload:
+                    payload[ts_key] = now
+
             for key, value in payload.items():
                 conn.execute(
                     """
@@ -1148,6 +1196,9 @@ class DatabaseManager:
             raise FileNotFoundError(f"Backup file not found: {src}")
         self.backup_database()
         shutil.copy2(src, self.db_path)
+        self._init_schema()
+        self._seed_default_settings()
+        self.update_settings({"sync_last_etag": "", "sync_last_digest": ""})
 
     # ---- Multi-PC Cloud Sync Snapshot & Smart Merge ----
 
@@ -1289,6 +1340,12 @@ class DatabaseManager:
             "tombstones": tombstones_data,
             "store_settings": {k: settings.get(k, "") for k in SYNCABLE_STORE_SETTINGS_KEYS},
             "store_settings_updated_at": settings.get("store_settings_updated_at", ""),
+            "synced_settings": {k: settings.get(k, "") for k in SYNCABLE_SETTINGS_KEYS},
+            "synced_settings_timestamps": {
+                k: settings.get(f"sync_setting_ts_{k}", "")
+                for k in SYNCABLE_SETTINGS_KEYS
+                if settings.get(f"sync_setting_ts_{k}", "")
+            },
         }
 
     def _snapshot_has_overwrites_or_deletes(self, snapshot: dict[str, Any]) -> bool:
@@ -1349,7 +1406,9 @@ class DatabaseManager:
                 uuid_remap,
                 part_uuid_to_id,
             )
-            resets_added = self._merge_profit_resets_and_settings(conn, snapshot)
+            resets_added, settings_updated, profit_state_updated = (
+                self._merge_profit_resets_and_settings(conn, snapshot)
+            )
 
         changed = any(
             v > 0
@@ -1361,13 +1420,16 @@ class DatabaseManager:
                 inv_stats["invoices_deleted"],
                 movements_added,
                 resets_added,
+                settings_updated,
             )
-        )
+        ) or profit_state_updated
         return {
             **part_stats,
             **inv_stats,
             "movements_added": movements_added,
             "resets_added": resets_added,
+            "settings_updated": settings_updated,
+            "profit_state_updated": profit_state_updated,
             "changed": changed,
         }
 
@@ -1687,7 +1749,7 @@ class DatabaseManager:
         self,
         conn: sqlite3.Connection,
         snapshot: dict[str, Any],
-    ) -> int:
+    ) -> tuple[int, int, bool]:
         existing_resets = {
             str(r["sync_uuid"])
             for r in conn.execute("SELECT sync_uuid FROM profit_resets").fetchall()
@@ -1713,6 +1775,7 @@ class DatabaseManager:
             added += 1
 
         # Reconcile profit reset state cleanly if remote reset is newer
+        profit_state_updated = False
         reset_state = snapshot.get("profit_reset_state") or {}
         r_reset_at = str(reset_state.get("profit_reset_at") or "").strip()
         local_reset_row = conn.execute(
@@ -1742,24 +1805,71 @@ class DatabaseManager:
                     "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     (k, v),
                 )
+            profit_state_updated = True
 
-        # Merge store-level settings if newer than local store settings edit
-        remote_settings_ts = str(snapshot.get("store_settings_updated_at") or "").strip()
-        local_ts_row = conn.execute(
-            "SELECT value FROM settings WHERE key = 'store_settings_updated_at'"
-        ).fetchone()
-        local_settings_ts = str(local_ts_row["value"]).strip() if local_ts_row else ""
+        # Merge all syncable settings with per-key timestamps (plus legacy store_settings fallback)
+        local_settings = dict(DEFAULT_SETTINGS)
+        for row in conn.execute("SELECT key, value FROM settings").fetchall():
+            local_settings[str(row["key"])] = str(row["value"])
+
+        remote_settings: dict[str, str] = {}
+        remote_ts_map: dict[str, str] = {}
+
+        remote_store_ts = str(snapshot.get("store_settings_updated_at") or "").strip()
         remote_store_settings = snapshot.get("store_settings") or {}
-        if remote_settings_ts and remote_settings_ts > local_settings_ts and isinstance(remote_store_settings, dict):
+        if isinstance(remote_store_settings, dict):
             for key in SYNCABLE_STORE_SETTINGS_KEYS:
                 if key in remote_store_settings:
+                    remote_settings[key] = str(remote_store_settings[key])
+                    if remote_store_ts:
+                        remote_ts_map[key] = remote_store_ts
+
+        remote_synced_settings = snapshot.get("synced_settings") or {}
+        remote_synced_ts = snapshot.get("synced_settings_timestamps") or {}
+        if isinstance(remote_synced_settings, dict):
+            for key in SYNCABLE_SETTINGS_KEYS:
+                if key in remote_synced_settings:
+                    remote_settings[key] = str(remote_synced_settings[key])
+                    if isinstance(remote_synced_ts, dict):
+                        ts_val = str(remote_synced_ts.get(key) or "").strip()
+                        if ts_val:
+                            remote_ts_map[key] = ts_val
+
+        settings_updated = 0
+        latest_store_ts = local_settings.get("store_settings_updated_at", "").strip()
+        for key in SYNCABLE_SETTINGS_KEYS:
+            if key not in remote_settings:
+                continue
+            r_val = remote_settings[key]
+            r_ts = remote_ts_map.get(key, "")
+            l_val = local_settings.get(key, DEFAULT_SETTINGS.get(key, ""))
+            l_ts = local_settings.get(f"sync_setting_ts_{key}", "").strip()
+
+            should_apply = False
+            if r_ts and r_ts > l_ts:
+                should_apply = True
+            elif not r_ts and not l_ts and l_val == DEFAULT_SETTINGS.get(key, "") and r_val != l_val:
+                should_apply = True
+
+            if should_apply:
+                if r_val != l_val:
                     conn.execute(
                         "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        (key, str(remote_store_settings[key])),
+                        (key, r_val),
                     )
+                    settings_updated += 1
+                if r_ts:
+                    conn.execute(
+                        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (f"sync_setting_ts_{key}", r_ts),
+                    )
+                    if key in SYNCABLE_STORE_SETTINGS_KEYS and r_ts > latest_store_ts:
+                        latest_store_ts = r_ts
+
+        if latest_store_ts > local_settings.get("store_settings_updated_at", "").strip():
             conn.execute(
                 "INSERT INTO settings (key, value) VALUES ('store_settings_updated_at', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (remote_settings_ts,),
+                (latest_store_ts,),
             )
 
-        return added
+        return added, settings_updated, profit_state_updated

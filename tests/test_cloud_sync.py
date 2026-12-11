@@ -358,3 +358,127 @@ def test_new_item_badge_syncs_and_etag_304_short_circuits(
     assert out2_pull.stats["parts_added"] == 1
     assert pc2.count_new_parts() == 1
     assert [p.barcode for p in pc2.list_parts(new_only=True)] == ["NEW-2"]
+
+
+def test_all_settings_and_profit_password_sync_on_single_gist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _FakeGistBackend()
+    _install_fake_github(monkeypatch, backend)
+
+    pc1 = DatabaseManager(tmp_path / "pc1_full.db")
+    pc2 = DatabaseManager(tmp_path / "pc2_full.db")
+
+    pc1.update_settings(
+        {
+            "store_name": "SS MOTORS & SPARES",
+            "store_address": "42 Ring Road",
+            "store_phone": "9876500000",
+            "store_gstin": "29ABCDE1234F1Z5",
+            "currency_symbol": "Rs.",
+            "tax_percent": "12.00",
+            "receipt_footer": "Visit Again!",
+            "wedge_global_capture": "0",
+            "beep_on_scan": "0",
+            "serial_baudrate": "115200",
+            "auto_check_updates": "0",
+            "skipped_update_version": "1.2.1",
+            "sync_interval_seconds": "10",
+            "sync_device_name": "Store Counter PC",
+            "serial_port": "COM4",
+            "serial_autoconnect": "1",
+            "camera_index": "2",
+            "github_token": "ghp_private_repo_secret",
+        }
+    )
+    pc1.set_profit_reset_password("shopkey99")
+
+    # Local tokens/secrets and per-PC hardware bindings must never be uploaded to the Gist
+    snap1 = pc1.export_sync_snapshot()
+    raw_json = json.dumps(snap1)
+    assert "ghp_private_repo_secret" not in raw_json
+    assert "COM4" not in raw_json
+    assert "Store Counter PC" in raw_json  # only as source_device_name metadata
+
+    out1 = sync_database_with_gist(pc1, token="ghp_sync_tok", create_if_missing=True)
+    assert out1.pushed is True
+    assert len(backend.gists) == 1
+
+    pc2.update_settings({"sync_device_name": "Owner Laptop", "serial_port": "COM1"})
+    out2 = sync_database_with_gist(pc2, token="ghp_sync_tok", gist_id=out1.gist_id)
+    assert out2.pulled_changes is True
+    assert out2.stats["settings_updated"] >= 10
+    assert "setting(s)" in out2.summary_line
+
+    s2 = pc2.get_settings()
+    assert s2["store_name"] == "SS MOTORS & SPARES"
+    assert s2["store_address"] == "42 Ring Road"
+    assert s2["tax_percent"] == "12.00"
+    assert s2["wedge_global_capture"] == "0"
+    assert s2["beep_on_scan"] == "0"
+    assert s2["serial_baudrate"] == "115200"
+    assert s2["auto_check_updates"] == "0"
+    assert s2["skipped_update_version"] == "1.2.1"
+    assert s2["sync_interval_seconds"] == "10"
+    # Per-PC values stay isolated
+    assert s2["sync_device_name"] == "Owner Laptop"
+    assert s2["serial_port"] == "COM1"
+    assert s2["serial_autoconnect"] == "0"
+    assert s2["camera_index"] == "0"
+    assert s2["github_token"] == ""
+    # Profit reset password works on PC2 immediately
+    assert pc2.has_profit_reset_password() is True
+    assert pc2.verify_profit_reset_password("shopkey99") is True
+
+    # Independent per-key edits on both PCs merge without clobbering each other
+    time.sleep(1.05)
+    pc1.update_settings({"store_name": "SS MOTORS PRO", "tax_percent": "12.00"})
+    pc2.update_settings({"beep_on_scan": "1"})
+
+    sync_database_with_gist(pc1, token="ghp_sync_tok", gist_id=out1.gist_id)
+    sync_database_with_gist(pc2, token="ghp_sync_tok", gist_id=out1.gist_id)
+    sync_database_with_gist(pc1, token="ghp_sync_tok", gist_id=out1.gist_id)
+
+    assert pc1.get_setting("store_name") == "SS MOTORS PRO"
+    assert pc2.get_setting("store_name") == "SS MOTORS PRO"
+    assert pc1.get_setting("beep_on_scan") == "1"
+    assert pc2.get_setting("beep_on_scan") == "1"
+    assert len(backend.gists) == 1
+
+    # MainWindow refreshes all UI tabs when sync_data_changed fires
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow(pc2)
+    try:
+        assert win.store_title_lbl.text() == "SS MOTORS PRO"
+        assert win.billing_tab.tax_spin.value() == pytest.approx(12.0)
+        assert win.settings_tab.beep_cb.isChecked() is True
+        assert win.updates_tab.auto_check_cb.isChecked() is False
+
+        time.sleep(1.05)
+        pc1.update_settings({"store_name": "SS AUTO HUB", "tax_percent": "18.00"})
+        sync_database_with_gist(pc1, token="ghp_sync_tok", gist_id=out1.gist_id)
+        out_pull = sync_database_with_gist(pc2, token="ghp_sync_tok", gist_id=out1.gist_id)
+        assert out_pull.pulled_changes is True
+        win._on_cloud_sync_data_changed()
+        assert win.store_title_lbl.text() == "SS AUTO HUB"
+        assert win.billing_tab.tax_spin.value() == pytest.approx(18.0)
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_checkbox_and_radio_indicators_have_visible_borders_and_assets() -> None:
+    from PySide6.QtCore import QDir
+    from app.ui.theme import APP_STYLESHEET, ensure_ui_assets
+
+    asset_root = ensure_ui_assets()
+    assert (asset_root / "checkbox_check.png").is_file()
+    assert (asset_root / "radio_dot.png").is_file()
+    assert str(asset_root) in QDir.searchPaths("ui")
+
+    assert "QCheckBox::indicator" in APP_STYLESHEET
+    assert "QTableWidget::indicator" in APP_STYLESHEET
+    assert "QRadioButton::indicator" in APP_STYLESHEET
+    assert "border: 2px solid" in APP_STYLESHEET
+    assert "url(ui:checkbox_check.png)" in APP_STYLESHEET
+    assert "url(ui:radio_dot.png)" in APP_STYLESHEET

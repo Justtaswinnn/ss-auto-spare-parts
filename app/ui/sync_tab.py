@@ -127,7 +127,7 @@ class SyncTab(QWidget):
         # Card 1: Status & Auto-Sync
         status_card = SectionCard(
             "Multi-PC Cloud Sync Status",
-            "Keep added parts, stock counts, invoices & daily profit synced between your Store PC and Home/Owner PC",
+            "Keep parts, stock counts, invoices, profit resets, passwords && settings synced on one Private Gist",
         )
         self.sync_now_btn = QPushButton("Sync Now")
         self.sync_now_btn.setProperty("variant", "primary")
@@ -149,7 +149,7 @@ class SyncTab(QWidget):
 
         auto_row = QHBoxLayout()
         auto_row.setSpacing(12)
-        self.auto_sync_cb = QCheckBox("Instant auto-sync parts, stock && invoices across PCs")
+        self.auto_sync_cb = QCheckBox("Instant auto-sync everything (parts, stock, sales && settings)")
         self.auto_sync_cb.toggled.connect(self._on_auto_sync_toggled)
         self.interval_combo = QComboBox()
         self.interval_combo.addItem("Instant (Every 3 seconds)", 3)
@@ -322,6 +322,14 @@ class SyncTab(QWidget):
         interval_sec = int(self.interval_combo.currentData() or 3)
         self.db.update_settings({"sync_interval_seconds": str(interval_sec)})
         self._configure_auto_timer()
+        self.schedule_debounced_push()
+
+    def _sync_interval_widget_from_db(self) -> None:
+        interval_sec = int(self.db.get_setting("sync_interval_seconds", "3") or 3)
+        idx = self.interval_combo.findData(interval_sec)
+        self.interval_combo.blockSignals(True)
+        self.interval_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.interval_combo.blockSignals(False)
 
     def _configure_auto_timer(self) -> None:
         if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
@@ -472,8 +480,15 @@ class SyncTab(QWidget):
         if changed_or_manual:
             self._append_log(outcome.summary_line)
             self.refresh_local_summary()
+        if outcome.stats.get("settings_updated"):
+            self._sync_interval_widget_from_db()
         self._configure_auto_timer()
-        if outcome.pulled_changes or outcome.stats.get("resets_added"):
+        if (
+            outcome.pulled_changes
+            or outcome.stats.get("resets_added")
+            or outcome.stats.get("settings_updated")
+            or outcome.stats.get("profit_state_updated")
+        ):
             self.sync_data_changed.emit()
         if not self._silent_sync:
             QMessageBox.information(self, "Cloud Sync Complete", outcome.summary_line)

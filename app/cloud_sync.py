@@ -165,6 +165,8 @@ def snapshot_digest(snapshot: dict[str, Any]) -> str:
         "tombstones": tombstones,
         "store_settings": snapshot.get("store_settings") or {},
         "store_settings_updated_at": snapshot.get("store_settings_updated_at") or "",
+        "synced_settings": snapshot.get("synced_settings") or {},
+        "synced_settings_timestamps": snapshot.get("synced_settings_timestamps") or {},
     }
     encoded = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -340,6 +342,21 @@ def push_gist_snapshot(
     return updated_at
 
 
+def _empty_sync_stats() -> dict[str, Any]:
+    return {
+        "parts_added": 0,
+        "parts_updated": 0,
+        "parts_deleted": 0,
+        "invoices_added": 0,
+        "invoices_deleted": 0,
+        "movements_added": 0,
+        "resets_added": 0,
+        "settings_updated": 0,
+        "profit_state_updated": False,
+        "changed": False,
+    }
+
+
 def _format_sync_summary(stats: dict[str, Any], pushed: bool, created: bool = False) -> str:
     if created:
         return "Created Private Cloud Sync & uploaded local store data"
@@ -354,6 +371,10 @@ def _format_sync_summary(stats: dict[str, Any], pushed: bool, created: bool = Fa
         fragments.append(f"+{stats['invoices_added']} invoices")
     if stats.get("invoices_deleted"):
         fragments.append(f"-{stats['invoices_deleted']} invoices removed")
+    if stats.get("resets_added") or stats.get("profit_state_updated"):
+        fragments.append("profit reset")
+    if stats.get("settings_updated"):
+        fragments.append(f"{stats['settings_updated']} setting(s)")
     if not fragments and pushed:
         return "Uploaded local updates to Cloud Sync"
     if not fragments:
@@ -410,16 +431,7 @@ def sync_database_with_gist(
                 status_text=msg,
                 pushed=True,
                 pulled_changes=False,
-                stats={
-                    "parts_added": 0,
-                    "parts_updated": 0,
-                    "parts_deleted": 0,
-                    "invoices_added": 0,
-                    "invoices_deleted": 0,
-                    "movements_added": 0,
-                    "resets_added": 0,
-                    "changed": False,
-                },
+                stats=_empty_sync_stats(),
                 synced_at=now_str,
                 remote_updated_at=summary.updated_at,
                 summary_line=msg,
@@ -455,16 +467,7 @@ def sync_database_with_gist(
             status_text=msg,
             pushed=False,
             pulled_changes=False,
-            stats={
-                "parts_added": 0,
-                "parts_updated": 0,
-                "parts_deleted": 0,
-                "invoices_added": 0,
-                "invoices_deleted": 0,
-                "movements_added": 0,
-                "resets_added": 0,
-                "changed": False,
-            },
+            stats=_empty_sync_stats(),
             synced_at=now_str,
             remote_updated_at="",
             summary_line=msg,
@@ -500,16 +503,7 @@ def sync_database_with_gist(
             status_text=msg,
             pushed=False,
             pulled_changes=False,
-            stats={
-                "parts_added": 0,
-                "parts_updated": 0,
-                "parts_deleted": 0,
-                "invoices_added": 0,
-                "invoices_deleted": 0,
-                "movements_added": 0,
-                "resets_added": 0,
-                "changed": False,
-            },
+            stats=_empty_sync_stats(),
             synced_at=now_str,
             remote_updated_at=remote_updated_at,
             summary_line=msg,

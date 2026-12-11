@@ -98,6 +98,7 @@ class UpdatesTab(QWidget):
 
     restart_requested = Signal(str)
     update_available = Signal(object)
+    settings_changed = Signal()
 
     def __init__(self, db: DatabaseManager, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -160,9 +161,7 @@ class UpdatesTab(QWidget):
 
         self.auto_check_cb = QCheckBox("Automatically check GitHub for updates when the app opens")
         self.auto_check_cb.setChecked(self.db.get_setting("auto_check_updates", "1") == "1")
-        self.auto_check_cb.toggled.connect(
-            lambda chk: self.db.update_settings({"auto_check_updates": "1" if chk else "0"})
-        )
+        self.auto_check_cb.toggled.connect(self._on_auto_check_toggled)
         net_card.body_layout.addWidget(self.auto_check_cb)
 
         url_row = QHBoxLayout()
@@ -259,6 +258,17 @@ class UpdatesTab(QWidget):
         scroll.setWidget(container)
         outer.addWidget(scroll)
 
+    def load_settings(self) -> None:
+        """Reload synced update preferences from the database without triggering push."""
+        self.auto_check_cb.blockSignals(True)
+        self.auto_check_cb.setChecked(self.db.get_setting("auto_check_updates", "1") == "1")
+        self.auto_check_cb.blockSignals(False)
+        self.url_edit.setText(self.db.get_setting("update_manifest_url", ""))
+
+    def _on_auto_check_toggled(self, checked: bool) -> None:
+        self.db.update_settings({"auto_check_updates": "1" if checked else "0"})
+        self.settings_changed.emit()
+
     def _save_online_settings(self) -> None:
         self.db.update_settings(
             {
@@ -267,6 +277,7 @@ class UpdatesTab(QWidget):
                 "auto_check_updates": "1" if self.auto_check_cb.isChecked() else "0",
             }
         )
+        self.settings_changed.emit()
         QMessageBox.information(self, "Saved", "Online update settings saved.")
 
     def start_background_update_check(self) -> None:
@@ -296,6 +307,7 @@ class UpdatesTab(QWidget):
             return
         if not silent:
             self.db.update_settings({"update_manifest_url": url, "github_token": token})
+            self.settings_changed.emit()
         self._silent_check = silent
         self.check_online_btn.setEnabled(False)
         self.install_online_btn.setEnabled(False)
@@ -490,6 +502,7 @@ class UpdatesTab(QWidget):
         self.pending_restart_lbl.setStyleSheet("color: #059669; font-weight: 700;")
         self.restart_btn.setEnabled(True)
         self.db.update_settings({"skipped_update_version": ""})
+        self.settings_changed.emit()
         self.refresh_history()
 
         if self._auto_restart_after_install:

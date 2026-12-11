@@ -263,10 +263,13 @@ class MainWindow(QMainWindow):
         self.billing_tab.inventory_changed.connect(self._on_inventory_changed)
         self.scan_tab.send_to_bill_requested.connect(self._send_barcode_to_bill)
         self.settings_tab.settings_saved.connect(self._on_settings_saved)
+        self.settings_tab.password_updated.connect(self.sync_tab.schedule_debounced_push)
         self.dashboard_tab.password_configured.connect(self.settings_tab.refresh_password_status)
+        self.dashboard_tab.password_configured.connect(self.sync_tab.schedule_debounced_push)
         self.dashboard_tab.profit_reset_completed.connect(self.sync_tab.schedule_debounced_push)
         self.updates_tab.restart_requested.connect(self._restart_application)
         self.updates_tab.update_available.connect(self._on_update_available)
+        self.updates_tab.settings_changed.connect(self.sync_tab.schedule_debounced_push)
         self.sync_tab.sync_data_changed.connect(self._on_cloud_sync_data_changed)
         self.sync_tab.sync_status_updated.connect(self._on_sync_status_updated)
 
@@ -405,6 +408,8 @@ class MainWindow(QMainWindow):
         self._refresh_nav_badges()
         self.billing_tab.refresh_invoices()
         self.settings_tab.load_settings()
+        self.updates_tab.load_settings()
+        self.scan_tab.baud_combo.setCurrentText(self.db.get_setting("serial_baudrate", "9600"))
 
     def _on_sync_status_updated(self, status_text: str) -> None:
         self.top_sync_btn.setToolTip(f"Cloud Sync: {status_text}")
@@ -522,6 +527,7 @@ class MainWindow(QMainWindow):
             self.db.update_settings(
                 {"skipped_update_version": self._pending_update_manifest.version}
             )
+            self.sync_tab.schedule_debounced_push()
         self.update_banner.hide()
 
     def _restart_application(self, swap_script_path: str) -> None:
