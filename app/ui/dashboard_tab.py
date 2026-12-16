@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.database import DatabaseManager
+from app.ui.theme import ThemeSpec, get_active_theme
 from app.ui.widgets import SectionCard, StatTile
 
 
@@ -45,7 +46,8 @@ class DashboardTab(QWidget):
         # Action strip
         top_bar = QHBoxLayout()
         summary_hint = QLabel("Live snapshot of inventory health, sales, and today's profit margin")
-        summary_hint.setStyleSheet("color: #6B7280; font-size: 12px;")
+        summary_hint.setProperty("textRole", "muted")
+        summary_hint.setStyleSheet("font-size: 12px;")
 
         self.reset_history_btn = QPushButton("Reset Log")
         self.reset_history_btn.clicked.connect(self._show_reset_history)
@@ -94,10 +96,7 @@ class DashboardTab(QWidget):
             "Items at or below their minimum stock threshold",
         )
         self.low_badge = QLabel("0 items")
-        self.low_badge.setStyleSheet(
-            "background:#FEF2F2; color:#DC2626; border:1px solid #FCA5A5; "
-            "border-radius:10px; padding:2px 10px; font-size:11px; font-weight:600;"
-        )
+        self._apply_badge_theme(get_active_theme())
         low_card.add_header_widget(self.low_badge)
 
         self.low_table = QTableWidget(0, 6)
@@ -134,7 +133,19 @@ class DashboardTab(QWidget):
         splitter.setSizes([520, 520])
         layout.addWidget(splitter, 1)
 
+    def _apply_badge_theme(self, t: ThemeSpec) -> None:
+        self.low_badge.setStyleSheet(
+            f"background:{t.danger_bg}; color:{t.danger}; border:1px solid {t.danger_border}; "
+            "border-radius:10px; padding:2px 10px; font-size:11px; font-weight:600;"
+        )
+
+    def apply_theme(self, theme: ThemeSpec) -> None:
+        self._apply_badge_theme(theme)
+        self.refresh()
+
     def refresh(self) -> None:
+        t = get_active_theme()
+        self._apply_badge_theme(t)
         settings = self.db.get_settings()
         currency = settings.get("currency_symbol", "₹")
         summary = self.db.get_dashboard_summary()
@@ -151,7 +162,7 @@ class DashboardTab(QWidget):
         self.card_low.set_value(
             f"{low_count}",
             "Needs restocking" if low_count > 0 else "All stock healthy",
-            value_color="#DC2626" if low_count > 0 else "#059669",
+            value_color=t.danger if low_count > 0 else t.success,
         )
         self.card_sales.set_value(
             f"{currency}{summary['today_sales']:,.2f}",
@@ -167,7 +178,7 @@ class DashboardTab(QWidget):
         self.card_profit.set_value(
             f"{currency}{profit_val:,.2f}",
             profit_sub,
-            value_color="#059669" if profit_val >= 0 else "#DC2626",
+            value_color=t.success if profit_val >= 0 else t.danger,
         )
 
         low_parts = self.db.list_parts(low_stock_only=True)
@@ -186,7 +197,7 @@ class DashboardTab(QWidget):
             for c, val in enumerate(vals):
                 item = QTableWidgetItem(val)
                 if c == 4:
-                    item.setForeground(QColor("#DC2626"))
+                    item.setForeground(QColor(t.danger))
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 elif c == 5:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -207,7 +218,7 @@ class DashboardTab(QWidget):
             for c, val in enumerate(vals):
                 item = QTableWidgetItem(val)
                 if c == 3:
-                    color = "#059669" if mov.quantity_change > 0 else "#DC2626"
+                    color = t.success if mov.quantity_change > 0 else t.danger
                     item.setForeground(QColor(color))
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 elif c == 4:
@@ -228,7 +239,7 @@ class DashboardTab(QWidget):
                 "Create a password (min 4 characters) to protect Today's Profit resets."
             )
             info.setWordWrap(True)
-            info.setStyleSheet("color: #374151;")
+            info.setProperty("textRole", "secondary")
             layout.addWidget(info)
 
             form = QFormLayout()
@@ -278,7 +289,7 @@ class DashboardTab(QWidget):
             "All invoices and inventory stay untouched, and the reset is logged."
         )
         warn.setWordWrap(True)
-        warn.setStyleSheet("color: #374151;")
+        warn.setProperty("textRole", "secondary")
         layout.addWidget(warn)
 
         form = QFormLayout()

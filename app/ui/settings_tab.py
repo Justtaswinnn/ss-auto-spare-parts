@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtPrintSupport import QPrinterInfo
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -26,21 +27,118 @@ from app.barcode_service import list_serial_ports
 from app.config import BACKUP_DIR
 from app.database import DatabaseManager
 from app.receipt_printer import PAPER_FORMATS
+from app.ui.theme import DEFAULT_THEME_ID, THEMES, ThemeSpec, get_active_theme, get_theme
 from app.ui.widgets import SectionCard
 
 
+class _ThemeOptionCard(QFrame):
+    """Clickable preview card representing one selectable application theme."""
+
+    clicked = Signal(str)
+
+    def __init__(self, spec: ThemeSpec, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.spec = spec
+        self.theme_id = spec.theme_id
+        self.setProperty("themeCard", "true")
+        self.setProperty("selected", "false")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumHeight(112)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(8)
+
+        # Mini UI color swatch bar (sidebar + canvas + surface card + accent strip)
+        swatch = QFrame()
+        swatch.setFixedHeight(28)
+        swatch.setStyleSheet(
+            f"background-color: {spec.app_bg}; border: 1px solid {spec.border}; border-radius: 6px;"
+        )
+        sw_layout = QHBoxLayout(swatch)
+        sw_layout.setContentsMargins(0, 0, 4, 0)
+        sw_layout.setSpacing(6)
+
+        sw_side = QFrame()
+        sw_side.setFixedWidth(20)
+        sw_side.setStyleSheet(
+            f"background-color: {spec.sidebar_bg}; border: none; "
+            "border-top-left-radius: 5px; border-bottom-left-radius: 5px;"
+        )
+        sw_card = QFrame()
+        sw_card.setStyleSheet(
+            f"background-color: {spec.card_bg}; border: 1px solid {spec.border}; "
+            "border-radius: 4px; margin-top: 4px; margin-bottom: 4px;"
+        )
+        sw_card_layout = QHBoxLayout(sw_card)
+        sw_card_layout.setContentsMargins(5, 3, 5, 3)
+        sw_accent = QFrame()
+        sw_accent.setFixedSize(26, 8)
+        sw_accent.setStyleSheet(
+            f"background-color: {spec.accent}; border: none; border-radius: 3px;"
+        )
+        sw_dot = QFrame()
+        sw_dot.setFixedSize(8, 8)
+        sw_dot.setStyleSheet(
+            f"background-color: {spec.success}; border: none; border-radius: 4px;"
+        )
+        sw_card_layout.addWidget(sw_accent)
+        sw_card_layout.addStretch()
+        sw_card_layout.addWidget(sw_dot)
+
+        sw_layout.addWidget(sw_side)
+        sw_layout.addWidget(sw_card, 1)
+        root.addWidget(swatch)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(6)
+        self.name_lbl = QLabel(spec.name)
+        self.name_lbl.setProperty("textRole", "heading")
+        self.name_lbl.setStyleSheet("font-size: 13px; font-weight: 700;")
+        self.apply_btn = QPushButton("Apply")
+        self.apply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.apply_btn.setMinimumHeight(24)
+        self.apply_btn.setStyleSheet("min-height: 22px; padding: 2px 10px; font-size: 11px;")
+        self.apply_btn.clicked.connect(lambda: self.clicked.emit(self.theme_id))
+        top_row.addWidget(self.name_lbl, 1)
+        top_row.addWidget(self.apply_btn)
+        root.addLayout(top_row)
+
+        self.desc_lbl = QLabel(spec.description)
+        self.desc_lbl.setWordWrap(True)
+        self.desc_lbl.setProperty("textRole", "muted")
+        self.desc_lbl.setStyleSheet("font-size: 11px;")
+        root.addWidget(self.desc_lbl)
+
+    def set_selected(self, selected: bool) -> None:
+        self.setProperty("selected", "true" if selected else "false")
+        self.apply_btn.setText("Active" if selected else "Apply")
+        self.apply_btn.setProperty("variant", "primary" if selected else "")
+        for w in (self, self.apply_btn):
+            w.style().unpolish(w)
+            w.style().polish(w)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.theme_id)
+        super().mousePressEvent(event)
+
+
 class SettingsTab(QWidget):
-    """Configure store details, barcode scanner preferences, profit password, and backups."""
+    """Configure appearance theme, store details, scanner preferences, profit password, and backups."""
 
     settings_saved = Signal()
     password_updated = Signal()
+    theme_changed = Signal(str)
 
     def __init__(self, db: DatabaseManager, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.db = db
         self._settings_snapshot: dict[str, str] = {}
+        self._selected_theme_id: str = DEFAULT_THEME_ID
+        self._theme_cards: dict[str, _ThemeOptionCard] = {}
         self._build_ui()
-        self.load_settings()
+        self.load_settings(refresh_hardware=True)
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -53,6 +151,23 @@ class SettingsTab(QWidget):
         layout = QVBoxLayout(container)
         layout.setContentsMargins(0, 0, 8, 12)
         layout.setSpacing(14)
+
+        # Appearance & Themes card
+        themes_card = SectionCard(
+            "Appearance && Themes",
+            "Choose a color theme for the workspace — applies immediately across all tabs",
+        )
+        themes_grid = QGridLayout()
+        themes_grid.setSpacing(10)
+        for idx, (theme_id, spec) in enumerate(THEMES.items()):
+            card = _ThemeOptionCard(spec)
+            card.clicked.connect(self._on_theme_card_clicked)
+            self._theme_cards[theme_id] = card
+            themes_grid.addWidget(card, idx // 3, idx % 3)
+        for col in range(3):
+            themes_grid.setColumnStretch(col, 1)
+        themes_card.body_layout.addLayout(themes_grid)
+        layout.addWidget(themes_card)
 
         # Store details card
         store_card = SectionCard("Store Details && Tax", "Shown on printed and PDF customer receipts")
@@ -186,7 +301,7 @@ class SettingsTab(QWidget):
         scroll.setWidget(container)
         outer.addWidget(scroll)
 
-    def load_settings(self) -> None:
+    def load_settings(self, refresh_hardware: bool = False) -> None:
         s = self.db.get_settings()
         self.store_name_edit.setText(s.get("store_name", "SS AUTO SPARE PARTS"))
         self.store_address_edit.setText(s.get("store_address", ""))
@@ -205,11 +320,12 @@ class SettingsTab(QWidget):
         paper_idx = self.paper_size_combo.findData(s.get("receipt_paper_size", "A5"))
         self.paper_size_combo.setCurrentIndex(paper_idx if paper_idx >= 0 else 0)
 
-        self.printer_combo.clear()
-        self.printer_combo.addItem("(System Default)", "")
-        for p_info in QPrinterInfo.availablePrinters():
-            pname = p_info.printerName()
-            self.printer_combo.addItem(pname, pname)
+        if refresh_hardware or self.printer_combo.count() == 0:
+            self.printer_combo.clear()
+            self.printer_combo.addItem("(System Default)", "")
+            for p_info in QPrinterInfo.availablePrinters():
+                pname = p_info.printerName()
+                self.printer_combo.addItem(pname, pname)
         saved_printer = s.get("receipt_default_printer", "")
         if saved_printer and self.printer_combo.findData(saved_printer) < 0:
             self.printer_combo.addItem(f"{saved_printer} (Offline / Saved)", saved_printer)
@@ -223,21 +339,43 @@ class SettingsTab(QWidget):
         self.serial_baud_combo.setCurrentText(s.get("serial_baudrate", "9600"))
         self.cam_idx_spin.setValue(int(s.get("camera_index", "0") or 0))
 
-        self.serial_port_combo.clear()
-        self.serial_port_combo.addItem("(None)", "")
-        for port in list_serial_ports():
-            self.serial_port_combo.addItem(f"{port['device']} - {port['description']}", port["device"])
+        if refresh_hardware or self.serial_port_combo.count() == 0:
+            self.serial_port_combo.clear()
+            self.serial_port_combo.addItem("(None)", "")
+            for port in list_serial_ports():
+                self.serial_port_combo.addItem(f"{port['device']} - {port['description']}", port["device"])
         saved_port = s.get("serial_port", "")
         if saved_port and self.serial_port_combo.findData(saved_port) < 0:
             self.serial_port_combo.addItem(f"{saved_port} (Disconnected / Saved)", saved_port)
         idx = self.serial_port_combo.findData(saved_port)
         if idx >= 0:
             self.serial_port_combo.setCurrentIndex(idx)
+
+        self._selected_theme_id = get_theme(s.get("app_theme", DEFAULT_THEME_ID)).theme_id
+        self._sync_theme_card_selection()
         self.refresh_password_status()
         self._settings_snapshot = self._raw_form_state()
 
+    def _sync_theme_card_selection(self) -> None:
+        for tid, card in self._theme_cards.items():
+            card.set_selected(tid == self._selected_theme_id)
+
+    def _on_theme_card_clicked(self, theme_id: str) -> None:
+        resolved = get_theme(theme_id).theme_id
+        self._selected_theme_id = resolved
+        self._sync_theme_card_selection()
+        self.db.update_settings({"app_theme": resolved})
+        if self._settings_snapshot:
+            self._settings_snapshot["app_theme"] = resolved
+        self.theme_changed.emit(resolved)
+
+    def apply_theme(self, theme: ThemeSpec | None = None) -> None:
+        """Refresh status indicator colors when application theme changes."""
+        self.refresh_password_status(theme=theme)
+
     def _raw_form_state(self) -> dict[str, str]:
         return {
+            "app_theme": self._selected_theme_id,
             "store_name": self.store_name_edit.text(),
             "store_address": self.store_address_edit.text(),
             "store_phone": self.store_phone_edit.text(),
@@ -262,15 +400,16 @@ class SettingsTab(QWidget):
     def has_unsaved_changes(self) -> bool:
         return bool(self._settings_snapshot) and self._raw_form_state() != self._settings_snapshot
 
-    def refresh_password_status(self) -> None:
+    def refresh_password_status(self, theme: ThemeSpec | None = None) -> None:
+        t = theme or get_active_theme()
         has_pw = self.db.has_profit_reset_password()
         if has_pw:
             self.pw_status_lbl.setText("Configured (required before resetting Today's Profit)")
-            self.pw_status_lbl.setStyleSheet("color: #059669; font-weight: 600;")
+            self.pw_status_lbl.setStyleSheet(f"color: {t.success_text}; font-weight: 600;")
             self.current_pw_edit.setEnabled(True)
         else:
             self.pw_status_lbl.setText("Not set yet — configure a password below")
-            self.pw_status_lbl.setStyleSheet("color: #B45309; font-weight: 600;")
+            self.pw_status_lbl.setStyleSheet(f"color: {t.warning}; font-weight: 600;")
             self.current_pw_edit.setEnabled(False)
             self.current_pw_edit.clear()
 
@@ -298,6 +437,7 @@ class SettingsTab(QWidget):
 
     def save_settings(self) -> None:
         updates = {
+            "app_theme": self._selected_theme_id,
             "store_name": self.store_name_edit.text().strip() or "SS AUTO SPARE PARTS",
             "store_address": self.store_address_edit.text().strip(),
             "store_phone": self.store_phone_edit.text().strip(),
@@ -354,5 +494,6 @@ class SettingsTab(QWidget):
                 QMessageBox.critical(self, "Restore Failed", f"Could not restore database:\n{exc}")
                 return
             self.load_settings()
+            self.theme_changed.emit(self._selected_theme_id)
             self.settings_saved.emit()
             QMessageBox.information(self, "Restored", "Database restored successfully.")

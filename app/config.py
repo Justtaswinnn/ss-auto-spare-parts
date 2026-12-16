@@ -76,6 +76,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "receipt_paper_size": "A5",
     "receipt_show_actual_amount": "1",
     "receipt_default_printer": "",
+    "app_theme": "classic_blue",
     "serial_port": "",
     "serial_baudrate": "9600",
     "serial_autoconnect": "0",

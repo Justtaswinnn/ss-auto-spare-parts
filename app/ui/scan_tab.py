@@ -30,6 +30,7 @@ from app.barcode_service import list_available_cameras, list_serial_ports, norma
 from app.database import DatabaseManager
 from app.models import Part
 from app.ui.part_dialog import PartDialog
+from app.ui.theme import ThemeSpec, get_active_theme
 from app.ui.widgets import SectionCard
 
 
@@ -67,7 +68,8 @@ class ScanTab(QWidget):
         mode_row = QHBoxLayout()
         mode_row.setSpacing(12)
         mode_lbl = QLabel("Mode:")
-        mode_lbl.setStyleSheet("font-weight: 600; color: #374151;")
+        mode_lbl.setProperty("textRole", "secondary")
+        mode_lbl.setStyleSheet("font-weight: 600;")
         mode_row.addWidget(mode_lbl)
 
         self.mode_group = QButtonGroup(self)
@@ -121,7 +123,8 @@ class ScanTab(QWidget):
 
         serial_card = SectionCard("USB Serial / COM Scanner")
         self.serial_status_lbl = QLabel("Disconnected")
-        self.serial_status_lbl.setStyleSheet("color: #6B7280; font-size: 11.5px; font-weight: 600;")
+        self.serial_status_lbl.setProperty("textRole", "muted")
+        self.serial_status_lbl.setStyleSheet("font-size: 11.5px; font-weight: 600;")
         serial_card.add_header_widget(self.serial_status_lbl)
 
         serial_controls = QHBoxLayout()
@@ -143,7 +146,8 @@ class ScanTab(QWidget):
 
         cam_card = SectionCard("Webcam / Camera Scanner")
         self.cam_status_lbl = QLabel("Off")
-        self.cam_status_lbl.setStyleSheet("color: #6B7280; font-size: 11.5px; font-weight: 600;")
+        self.cam_status_lbl.setProperty("textRole", "muted")
+        self.cam_status_lbl.setStyleSheet("font-size: 11.5px; font-weight: 600;")
         cam_card.add_header_widget(self.cam_status_lbl)
 
         cam_controls = QHBoxLayout()
@@ -184,10 +188,12 @@ class ScanTab(QWidget):
         item_card.add_header_widget(self.add_to_bill_btn)
 
         self.part_title_lbl = QLabel("Waiting for scan...")
-        self.part_title_lbl.setStyleSheet("font-size: 16px; font-weight: 700; color: #111827;")
+        self.part_title_lbl.setProperty("textRole", "heading")
+        self.part_title_lbl.setStyleSheet("font-size: 16px; font-weight: 700;")
         self.part_meta_lbl = QLabel("Scan any spare part barcode to view stock, pricing, and rack location.")
         self.part_meta_lbl.setWordWrap(True)
-        self.part_meta_lbl.setStyleSheet("color: #4B5563; font-size: 12.5px; line-height: 1.4;")
+        self.part_meta_lbl.setProperty("textRole", "secondary")
+        self.part_meta_lbl.setStyleSheet("font-size: 12.5px; line-height: 1.4;")
         item_card.body_layout.addWidget(self.part_title_lbl)
         item_card.body_layout.addWidget(self.part_meta_lbl)
         left_layout.addWidget(item_card)
@@ -224,8 +230,17 @@ class ScanTab(QWidget):
         splitter.setSizes([600, 400])
         layout.addWidget(splitter, 1)
 
-    def refresh_devices(self) -> None:
-        self.refresh_serial_ports()
+    def refresh_devices(self, refresh_ports: bool = True) -> None:
+        if refresh_ports or self.serial_port_combo.count() == 0:
+            self.refresh_serial_ports()
+        else:
+            saved_port = self.db.get_setting("serial_port", "")
+            if saved_port:
+                if self.serial_port_combo.findData(saved_port) < 0:
+                    self.serial_port_combo.addItem(f"{saved_port} (Disconnected)", saved_port)
+                idx = self.serial_port_combo.findData(saved_port)
+                if idx >= 0:
+                    self.serial_port_combo.setCurrentIndex(idx)
         self.cam_combo.clear()
         saved_idx = int(self.db.get_setting("camera_index", "0") or 0)
         for idx in sorted({0, 1, saved_idx}):
@@ -284,6 +299,14 @@ class ScanTab(QWidget):
             cam_idx = self.cam_combo.currentData()
             self.camera_start_requested.emit(int(cam_idx if cam_idx is not None else 0))
 
+    def apply_theme(self, theme: ThemeSpec) -> None:
+        self.serial_status_lbl.setStyleSheet(
+            f"color:{theme.success_text if self._serial_connected else theme.text_muted}; font-weight:600; font-size:11.5px;"
+        )
+        self.cam_status_lbl.setStyleSheet(
+            f"color:{theme.success_text if self._camera_running else theme.text_muted}; font-weight:600; font-size:11.5px;"
+        )
+
     def set_serial_status(self, connected: bool, message: str) -> None:
         self._serial_connected = connected
         self.serial_toggle_btn.setText("Disconnect" if connected else "Connect")
@@ -291,10 +314,9 @@ class ScanTab(QWidget):
         self.serial_toggle_btn.style().unpolish(self.serial_toggle_btn)
         self.serial_toggle_btn.style().polish(self.serial_toggle_btn)
         self.serial_status_lbl.setText(message)
+        t = get_active_theme()
         self.serial_status_lbl.setStyleSheet(
-            "color:#059669; font-weight:600; font-size:11.5px;"
-            if connected
-            else "color:#6B7280; font-weight:600; font-size:11.5px;"
+            f"color:{t.success_text if connected else t.text_muted}; font-weight:600; font-size:11.5px;"
         )
 
     def set_camera_status(self, active: bool, message: str) -> None:
@@ -304,10 +326,9 @@ class ScanTab(QWidget):
         self.cam_toggle_btn.style().unpolish(self.cam_toggle_btn)
         self.cam_toggle_btn.style().polish(self.cam_toggle_btn)
         self.cam_status_lbl.setText(message)
+        t = get_active_theme()
         self.cam_status_lbl.setStyleSheet(
-            "color:#059669; font-weight:600; font-size:11.5px;"
-            if active
-            else "color:#6B7280; font-weight:600; font-size:11.5px;"
+            f"color:{t.success_text if active else t.text_muted}; font-weight:600; font-size:11.5px;"
         )
         if not active:
             self.camera_preview.setPixmap(QPixmap())

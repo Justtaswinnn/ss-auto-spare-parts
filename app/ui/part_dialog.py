@@ -27,6 +27,7 @@ from app.barcode_service import normalize_scanned_barcode, render_code128_qimage
 from app.config import DEFAULT_CATEGORIES
 from app.database import DatabaseManager
 from app.models import Part
+from app.ui.theme import get_active_theme
 
 
 class PartDialog(QDialog):
@@ -44,6 +45,7 @@ class PartDialog(QDialog):
         self.part = part
         self.saved_part_id: int | None = part.id if part else None
         self._loaded_qty: int = part.quantity if part is not None else 0
+        self._currency: str = self.db.get_setting("currency_symbol", "₹")
 
         self.setWindowTitle("Edit Spare Part" if part else "Add New Spare Part")
         self.setMinimumWidth(620)
@@ -133,7 +135,8 @@ class PartDialog(QDialog):
         form.addRow("Pricing:", price_row)
 
         self.pricing_hint_lbl = QLabel("")
-        self.pricing_hint_lbl.setStyleSheet("font-size: 11.5px; color: #4B5563;")
+        self.pricing_hint_lbl.setProperty("textRole", "muted")
+        self.pricing_hint_lbl.setStyleSheet("font-size: 11.5px;")
         form.addRow("", self.pricing_hint_lbl)
 
         stock_row = QHBoxLayout()
@@ -195,7 +198,8 @@ class PartDialog(QDialog):
         self._update_pricing_hint()
 
     def _update_pricing_hint(self) -> None:
-        currency = self.db.get_setting("currency_symbol", "₹")
+        t = get_active_theme()
+        currency = self._currency
         cost = self.cost_spin.value()
         mrp = self.mrp_spin.value()
         sell = self.sell_spin.value()
@@ -203,7 +207,7 @@ class PartDialog(QDialog):
             self.pricing_hint_lbl.setText(
                 f"Sell price ({currency}{sell:,.2f}) cannot exceed MRP ({currency}{mrp:,.2f})."
             )
-            self.pricing_hint_lbl.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #DC2626;")
+            self.pricing_hint_lbl.setStyleSheet(f"font-size: 11.5px; font-weight: 600; color: {t.danger};")
             return
         profit = sell - cost
         parts_txt = [f"Profit/unit: {currency}{profit:,.2f}"]
@@ -212,9 +216,9 @@ class PartDialog(QDialog):
             parts_txt.append(f"Customer Discount off MRP: {disc_pct:.1f}%")
         if profit < 0.0:
             parts_txt.append("Sell is below Buy Cost (negative profit!)")
-            self.pricing_hint_lbl.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #DC2626;")
+            self.pricing_hint_lbl.setStyleSheet(f"font-size: 11.5px; font-weight: 600; color: {t.danger};")
         else:
-            self.pricing_hint_lbl.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #059669;")
+            self.pricing_hint_lbl.setStyleSheet(f"font-size: 11.5px; font-weight: 600; color: {t.success_text};")
         self.pricing_hint_lbl.setText("   •   ".join(parts_txt))
 
     def _generate_barcode(self) -> None:

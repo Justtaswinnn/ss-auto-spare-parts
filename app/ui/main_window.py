@@ -37,7 +37,15 @@ from app.ui.part_dialog import PartDialog
 from app.ui.scan_tab import ScanTab
 from app.ui.settings_tab import SettingsTab
 from app.ui.sync_tab import SyncTab
-from app.ui.theme import NAV_ICONS, get_brand_icon, get_brand_pixmap, make_svg_icon
+from app.ui.theme import (
+    NAV_ICONS,
+    ThemeSpec,
+    apply_app_theme,
+    get_active_theme,
+    get_brand_icon,
+    get_brand_pixmap,
+    make_svg_icon,
+)
 from app.ui.updates_tab import UpdatesTab
 from app.updater import finalize_pending_update_history, launch_restart
 
@@ -59,9 +67,12 @@ class MainWindow(QMainWindow):
         self._nav_buttons: list[tuple[QPushButton, str, str, str]] = []
         self._pending_update_manifest = None
         finalize_pending_update_history(self.db)
+        initial_theme = self.db.get_setting("app_theme", "classic_blue")
+        apply_app_theme(initial_theme, self)
         self._build_ui()
         self._setup_global_wedge()
         self._apply_settings()
+        self._refresh_theme_widgets(get_active_theme())
         self._maybe_autoconnect_serial()
         if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
             QTimer.singleShot(2000, self.updates_tab.start_background_update_check)
@@ -102,10 +113,9 @@ class MainWindow(QMainWindow):
         side_layout.addLayout(brand_row)
         side_layout.addSpacing(14)
 
-        sep = QFrame()
-        sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setStyleSheet("background-color: #1F2937; max-height: 1px; border: none;")
-        side_layout.addWidget(sep)
+        self.sidebar_sep = QFrame()
+        self.sidebar_sep.setFrameShape(QFrame.Shape.HLine)
+        side_layout.addWidget(self.sidebar_sep)
         side_layout.addSpacing(8)
 
         # Pages
@@ -148,30 +158,22 @@ class MainWindow(QMainWindow):
         # Sidebar bottom scanner status card
         status_card = QFrame()
         status_card.setObjectName("ScannerStatusCard")
-        status_card.setStyleSheet(
-            "QFrame#ScannerStatusCard { background-color: #1F2937; border: 1px solid #374151; border-radius: 10px; padding: 10px; }"
-        )
         sc_layout = QVBoxLayout(status_card)
         sc_layout.setContentsMargins(6, 4, 6, 4)
         sc_layout.setSpacing(4)
-        sc_title = QLabel("SCANNER STATUS")
-        sc_title.setStyleSheet("color: #9CA3AF; font-size: 10px; font-weight: 700; letter-spacing: 0.8px;")
+        self.sc_title = QLabel("SCANNER STATUS")
+        sc_layout.addWidget(self.sc_title)
         self.sidebar_wedge_lbl = QLabel("• USB Wedge: Ready")
-        self.sidebar_wedge_lbl.setStyleSheet("color: #34D399; font-size: 11.5px; font-weight: 500;")
         self.sidebar_serial_lbl = QLabel("• Serial COM: Off")
-        self.sidebar_serial_lbl.setStyleSheet("color: #9CA3AF; font-size: 11.5px;")
         self.sidebar_cam_lbl = QLabel("• Camera: Off")
-        self.sidebar_cam_lbl.setStyleSheet("color: #9CA3AF; font-size: 11.5px;")
-        sc_layout.addWidget(sc_title)
         sc_layout.addWidget(self.sidebar_wedge_lbl)
         sc_layout.addWidget(self.sidebar_serial_lbl)
         sc_layout.addWidget(self.sidebar_cam_lbl)
         side_layout.addWidget(status_card)
 
-        ver_lbl = QLabel(f"v{APP_VERSION}  •  SS Auto Spare Parts")
-        ver_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        ver_lbl.setStyleSheet("color: #6B7280; font-size: 11px; margin-top: 4px;")
-        side_layout.addWidget(ver_lbl)
+        self.ver_lbl = QLabel(f"v{APP_VERSION}  •  SS Auto Spare Parts")
+        self.ver_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        side_layout.addWidget(self.ver_lbl)
 
         root_layout.addWidget(sidebar)
 
@@ -221,15 +223,13 @@ class MainWindow(QMainWindow):
 
         # Non-intrusive GitHub Update Notification Banner
         self.update_banner = QFrame()
+        self.update_banner.setObjectName("UpdateBanner")
         self.update_banner.setVisible(False)
-        self.update_banner.setStyleSheet(
-            "QFrame { background-color: #EFF6FF; border: 1px solid #93C5FD; border-radius: 10px; padding: 6px 12px; }"
-        )
         ub_layout = QHBoxLayout(self.update_banner)
         ub_layout.setContentsMargins(6, 4, 6, 4)
         ub_layout.setSpacing(10)
         self.update_banner_lbl = QLabel("A new update is available on GitHub.")
-        self.update_banner_lbl.setStyleSheet("color: #1E3A8A; font-weight: 600; font-size: 12.5px;")
+        self.update_banner_lbl.setObjectName("UpdateBannerLabel")
         ub_install_btn = QPushButton("Update Now && Restart")
         ub_install_btn.setProperty("variant", "primary")
         ub_install_btn.clicked.connect(self._on_banner_install_clicked)
@@ -267,6 +267,7 @@ class MainWindow(QMainWindow):
         self.scan_tab.send_part_to_bill_requested.connect(self._send_part_id_to_bill)
         self.settings_tab.settings_saved.connect(self._on_settings_saved)
         self.settings_tab.password_updated.connect(self.sync_tab.schedule_debounced_push)
+        self.settings_tab.theme_changed.connect(self._on_theme_changed)
         self.dashboard_tab.password_configured.connect(self.settings_tab.refresh_password_status)
         self.dashboard_tab.password_configured.connect(self.sync_tab.schedule_debounced_push)
         self.dashboard_tab.profit_reset_completed.connect(self.sync_tab.schedule_debounced_push)
@@ -287,18 +288,22 @@ class MainWindow(QMainWindow):
         self._switch_page(0)
 
     def _refresh_nav_badges(self) -> None:
+        t = get_active_theme()
         new_count = self.db.count_new_parts()
         current_idx = self.stack.currentIndex()
         for idx, (btn, icon_key, title, subtitle) in enumerate(self._nav_buttons):
             active = idx == current_idx
+            icon_color = "#FFFFFF" if active else t.sidebar_muted
             if icon_key == "inventory":
                 has_new = new_count > 0
                 btn.setIcon(
                     make_svg_icon(
                         NAV_ICONS[icon_key],
-                        "#FFFFFF" if active else "#9CA3AF",
+                        icon_color,
                         18,
                         badge_dot=has_new,
+                        dot_color=t.accent,
+                        dot_border=t.sidebar_bg,
                     )
                 )
                 btn.setText(f"{title} ({new_count})" if has_new else title)
@@ -312,9 +317,11 @@ class MainWindow(QMainWindow):
                 btn.setIcon(
                     make_svg_icon(
                         NAV_ICONS[icon_key],
-                        "#FFFFFF" if active else "#9CA3AF",
+                        icon_color,
                         18,
                         badge_dot=has_update,
+                        dot_color=t.accent,
+                        dot_border=t.sidebar_bg,
                     )
                 )
                 btn.setText("Updates (New)" if has_update else title)
@@ -327,7 +334,7 @@ class MainWindow(QMainWindow):
                 btn.setIcon(
                     make_svg_icon(
                         NAV_ICONS[icon_key],
-                        "#FFFFFF" if active else "#9CA3AF",
+                        icon_color,
                         18,
                     )
                 )
@@ -361,6 +368,7 @@ class MainWindow(QMainWindow):
         s = self.db.get_settings()
         self.store_title_lbl.setText(s.get("store_name", APP_NAME))
         self.wedge_filter.enabled = s.get("wedge_global_capture", "1") == "1"
+        self.billing_tab.refresh_currency(s.get("currency_symbol", "₹"))
         if sync_tax:
             self.billing_tab.tax_spin.setValue(float(s.get("tax_percent", "18.0") or 0.0))
         self._refresh_scanner_pill()
@@ -371,7 +379,30 @@ class MainWindow(QMainWindow):
             baud = int(s.get("serial_baudrate", "9600") or 9600)
             self.start_serial_scanner(s["serial_port"], baud)
 
+    def _on_theme_changed(self, theme_id: str) -> None:
+        theme = apply_app_theme(theme_id, self)
+        self._refresh_theme_widgets(theme)
+
+    def _refresh_theme_widgets(self, theme: ThemeSpec) -> None:
+        self.sidebar_sep.setStyleSheet(
+            f"background-color: {theme.sidebar_border}; max-height: 1px; border: none;"
+        )
+        self.sc_title.setStyleSheet(
+            f"color: {theme.sidebar_muted}; font-size: 10px; font-weight: 700; letter-spacing: 0.8px;"
+        )
+        self.ver_lbl.setStyleSheet(
+            f"color: {theme.sidebar_muted}; font-size: 11px; margin-top: 4px;"
+        )
+        self._refresh_scanner_pill()
+        self._refresh_nav_badges()
+        self.dashboard_tab.apply_theme(theme)
+        self.inventory_tab.apply_theme(theme)
+        self.billing_tab.apply_theme(theme)
+        self.scan_tab.apply_theme(theme)
+        self.settings_tab.apply_theme(theme)
+
     def _refresh_scanner_pill(self) -> None:
+        t = get_active_theme()
         if self.wedge_filter.enabled:
             self.sidebar_wedge_lbl.setText("• USB Wedge: Ready")
             self.sidebar_wedge_lbl.setStyleSheet("color: #34D399; font-size: 11.5px; font-weight: 500;")
@@ -384,14 +415,14 @@ class MainWindow(QMainWindow):
             self.sidebar_serial_lbl.setStyleSheet("color: #34D399; font-size: 11.5px; font-weight: 500;")
         else:
             self.sidebar_serial_lbl.setText("• Serial COM: Off")
-            self.sidebar_serial_lbl.setStyleSheet("color: #9CA3AF; font-size: 11.5px;")
+            self.sidebar_serial_lbl.setStyleSheet(f"color: {t.sidebar_muted}; font-size: 11.5px;")
 
         if self.camera_worker and self.camera_worker.isRunning():
             self.sidebar_cam_lbl.setText(f"• Camera: #{self.camera_worker.camera_index}")
             self.sidebar_cam_lbl.setStyleSheet("color: #34D399; font-size: 11.5px; font-weight: 500;")
         else:
             self.sidebar_cam_lbl.setText("• Camera: Off")
-            self.sidebar_cam_lbl.setStyleSheet("color: #9CA3AF; font-size: 11.5px;")
+            self.sidebar_cam_lbl.setStyleSheet(f"color: {t.sidebar_muted}; font-size: 11.5px;")
 
     def _on_inventory_changed(self) -> None:
         self.dashboard_tab.refresh()
@@ -409,15 +440,15 @@ class MainWindow(QMainWindow):
         self._refresh_nav_badges()
         self.billing_tab._refresh_cart_table()
         self.billing_tab.refresh_invoices()
-        self.settings_tab.load_settings()
+        self.settings_tab.load_settings(refresh_hardware=False)
         self.sync_tab.load_settings()
         self.updates_tab.load_settings()
-        self.scan_tab.refresh_devices()
+        self.scan_tab.refresh_devices(refresh_ports=False)
         self.sync_tab.refresh_local_summary()
         self.sync_tab.schedule_debounced_push()
 
     def _on_print_preferences_saved(self) -> None:
-        self.settings_tab.load_settings()
+        self.settings_tab.load_settings(refresh_hardware=False)
         self.sync_tab.schedule_debounced_push()
 
     def _on_top_sync_clicked(self) -> None:
@@ -440,7 +471,7 @@ class MainWindow(QMainWindow):
         self._refresh_nav_badges()
         self.billing_tab.refresh_invoices()
         if not self.settings_tab.has_unsaved_changes():
-            self.settings_tab.load_settings()
+            self.settings_tab.load_settings(refresh_hardware=False)
         if not (self.updates_tab.url_edit.hasFocus() or self.updates_tab.token_edit.hasFocus()):
             self.updates_tab.load_settings()
         if not (self.serial_worker and self.serial_worker.isRunning()):

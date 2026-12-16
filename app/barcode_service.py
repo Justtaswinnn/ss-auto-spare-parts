@@ -380,11 +380,25 @@ class CameraScannerWorker(QThread):
             self.status_changed.emit(False, "Camera stopped")
 
 
-def play_scan_beep() -> None:
-    """Play a short confirmation tone on Windows when a barcode is scanned."""
-    try:
-        import winsound
+_LAST_BEEP_TS: float = 0.0
+_BEEP_LOCK = threading.Lock()
 
-        winsound.Beep(1450, 70)
-    except Exception:
-        pass
+
+def play_scan_beep() -> None:
+    """Play a short confirmation tone asynchronously so scans never stall the UI thread."""
+    global _LAST_BEEP_TS
+    now = time.monotonic()
+    with _BEEP_LOCK:
+        if (now - _LAST_BEEP_TS) < 0.12:
+            return
+        _LAST_BEEP_TS = now
+
+    def _beep_worker() -> None:
+        try:
+            import winsound
+
+            winsound.Beep(1450, 70)
+        except Exception:
+            pass
+
+    threading.Thread(target=_beep_worker, daemon=True).start()

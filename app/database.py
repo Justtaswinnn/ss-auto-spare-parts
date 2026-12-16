@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 from datetime import datetime
+from functools import lru_cache
 import hashlib
 import hmac
 import math
@@ -80,6 +81,7 @@ def _protect_secret(plaintext: str) -> str:
         return raw
 
 
+@lru_cache(maxsize=64)
 def _unprotect_secret(stored: str) -> str:
     """Decrypt a DPAPI-protected credential (falls back cleanly for legacy plaintext)."""
     raw = str(stored or "")
@@ -121,8 +123,27 @@ class DatabaseManager:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._db_lock = threading.RLock()
+        self._write_epoch = 0
+        self._settings_cache: tuple[int, dict[str, str]] | None = None
         self._init_schema()
         self._seed_default_settings()
+
+    @property
+    def write_epoch(self) -> int:
+        """Monotonic counter incremented whenever a write transaction commits."""
+        return self._write_epoch
+
+    @contextmanager
+    def _read_connect(self) -> Iterator[sqlite3.Connection]:
+        """Open a non-blocking read-only WAL connection for concurrent UI queries."""
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 15000")
+        conn.execute("PRAGMA query_only = ON")
+        try:
+            yield conn
+        finally:
+            conn.close()
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -132,8 +153,12 @@ class DatabaseManager:
             conn.execute("PRAGMA busy_timeout = 15000")
             conn.execute("PRAGMA foreign_keys = ON")
             try:
+                before_changes = conn.total_changes
                 yield conn
                 conn.commit()
+                if conn.total_changes > before_changes:
+                    self._write_epoch += 1
+                    self._settings_cache = None
             except Exception:
                 conn.rollback()
                 raise
@@ -142,6 +167,8 @@ class DatabaseManager:
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS parts (
@@ -433,43 +460,71 @@ class DatabaseManager:
     # ---- Settings ----
 
     def get_settings(self) -> dict[str, str]:
-        with self._connect() as conn:
+        cached = self._settings_cache
+        epoch_before = self._write_epoch
+        if cached is not None and cached[0] == epoch_before:
+            return dict(cached[1])
+        with self._read_connect() as conn:
             rows = conn.execute("SELECT key, value FROM settings").fetchall()
         merged = dict(DEFAULT_SETTINGS)
         for row in rows:
             key = str(row["key"])
             val = str(row["value"])
             merged[key] = _unprotect_secret(val) if key in _SECRET_SETTINGS_KEYS else val
-        return merged
+        if self._write_epoch == epoch_before:
+            self._settings_cache = (epoch_before, merged)
+        return dict(merged)
 
     def get_setting(self, key: str, default: str = "") -> str:
-        with self._connect() as conn:
-            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
-        if row is not None:
-            val = str(row["value"])
-            return _unprotect_secret(val) if key in _SECRET_SETTINGS_KEYS else val
-        return DEFAULT_SETTINGS.get(key, default)
+        return self.get_settings().get(key, default)
 
     def update_settings(self, updates: dict[str, str]) -> None:
-        payload = {
-            k: (_protect_secret(str(v)) if k in _SECRET_SETTINGS_KEYS else str(v))
-            for k, v in updates.items()
-        }
+        if not updates:
+            return
         now = self._now_iso()
-        syncable_keys_present = [k for k in payload if k in SYNCABLE_SETTINGS_KEYS]
+        raw_updates = {k: str(v) for k, v in updates.items()}
+        keys_present = list(raw_updates.keys())
         with self._connect() as conn:
+            placeholders = ",".join("?" for _ in keys_present)
+            existing_rows = conn.execute(
+                f"SELECT key, value FROM settings WHERE key IN ({placeholders})",
+                keys_present,
+            ).fetchall()
+            existing_map = {str(r["key"]): str(r["value"]) for r in existing_rows}
+
+            payload: dict[str, str] = {}
             changed_syncable: list[str] = []
-            if syncable_keys_present:
-                placeholders = ",".join("?" for _ in syncable_keys_present)
-                existing_rows = conn.execute(
-                    f"SELECT key, value FROM settings WHERE key IN ({placeholders})",
-                    syncable_keys_present,
-                ).fetchall()
-                existing_map = {str(r["key"]): str(r["value"]) for r in existing_rows}
-                for key in syncable_keys_present:
-                    old_val = existing_map.get(key, DEFAULT_SETTINGS.get(key, ""))
-                    if payload[key] != old_val:
+            for key, raw_val in raw_updates.items():
+                has_existing = key in existing_map
+                old_stored = existing_map.get(key, "")
+                if key in _SECRET_SETTINGS_KEYS:
+                    if (
+                        has_existing
+                        and _unprotect_secret(old_stored) == raw_val
+                        and (
+                            not raw_val
+                            or old_stored.startswith(_DPAPI_PREFIX)
+                            or sys.platform != "win32"
+                        )
+                    ):
+                        continue
+                    new_stored = _protect_secret(raw_val)
+                else:
+                    if has_existing and old_stored == raw_val:
+                        continue
+                    new_stored = raw_val
+                    old_logical = (
+                        old_stored if has_existing else DEFAULT_SETTINGS.get(key, "")
+                    )
+                    if key in SYNCABLE_SETTINGS_KEYS and new_stored != old_logical:
                         changed_syncable.append(key)
+                if key in SYNCABLE_SETTINGS_KEYS and not has_existing:
+                    if new_stored != DEFAULT_SETTINGS.get(key, "") and key not in changed_syncable:
+                        changed_syncable.append(key)
+                payload[key] = new_stored
+
+            if not payload and not changed_syncable:
+                return
 
             if (
                 any(k in SYNCABLE_STORE_SETTINGS_KEYS for k in changed_syncable)
@@ -730,7 +785,7 @@ class DatabaseManager:
             return int(cursor.rowcount)
 
     def get_part_by_id(self, part_id: int) -> Part | None:
-        with self._connect() as conn:
+        with self._read_connect() as conn:
             row = conn.execute("SELECT * FROM parts WHERE id = ?", (part_id,)).fetchone()
         return self._row_to_part(row) if row else None
 
@@ -738,7 +793,7 @@ class DatabaseManager:
         cleaned = (code or "").strip()
         if not cleaned:
             return None
-        with self._connect() as conn:
+        with self._read_connect() as conn:
             row = conn.execute(
                 """
                 SELECT * FROM parts
@@ -749,6 +804,12 @@ class DatabaseManager:
                 (cleaned, cleaned, cleaned),
             ).fetchone()
         return self._row_to_part(row) if row else None
+
+    def get_all_part_ids(self) -> set[int]:
+        """Return the set of all existing part IDs using an index-only query."""
+        with self._read_connect() as conn:
+            rows = conn.execute("SELECT id FROM parts").fetchall()
+        return {int(r["id"]) for r in rows}
 
     def list_parts(
         self,
@@ -775,12 +836,12 @@ class DatabaseManager:
             query += " AND is_new = 1"
         query += " ORDER BY is_new DESC, name COLLATE NOCASE ASC"
 
-        with self._connect() as conn:
+        with self._read_connect() as conn:
             rows = conn.execute(query, params).fetchall()
         return [self._row_to_part(row) for row in rows]
 
     def count_new_parts(self) -> int:
-        with self._connect() as conn:
+        with self._read_connect() as conn:
             row = conn.execute("SELECT COUNT(*) AS cnt FROM parts WHERE is_new = 1").fetchone()
         return int(row["cnt"] or 0)
 
@@ -800,7 +861,7 @@ class DatabaseManager:
             return int(cur.rowcount)
 
     def get_categories(self) -> list[str]:
-        with self._connect() as conn:
+        with self._read_connect() as conn:
             rows = conn.execute(
                 "SELECT DISTINCT category FROM parts WHERE category != '' ORDER BY category COLLATE NOCASE"
             ).fetchall()
@@ -808,7 +869,7 @@ class DatabaseManager:
 
     def generate_unique_barcode(self, prefix: str = "SS") -> str:
         """Generate a unique store barcode like SS000001."""
-        with self._connect() as conn:
+        with self._read_connect() as conn:
             row = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 AS next_id FROM parts").fetchone()
             counter = int(row["next_id"])
             while True:
@@ -909,7 +970,7 @@ class DatabaseManager:
         return updated_parts
 
     def get_recent_movements(self, limit: int = 50) -> list[StockMovement]:
-        with self._connect() as conn:
+        with self._read_connect() as conn:
             rows = conn.execute(
                 """
                 SELECT m.*, p.name AS part_name, COALESCE(p.barcode, '') AS barcode
@@ -1156,7 +1217,7 @@ class DatabaseManager:
         query += " ORDER BY created_at DESC, id DESC LIMIT ?"
         params.append(limit)
 
-        with self._connect() as conn:
+        with self._read_connect() as conn:
             rows = conn.execute(query, params).fetchall()
         return [
             Invoice(
@@ -1178,7 +1239,7 @@ class DatabaseManager:
         ]
 
     def get_invoice_with_items(self, invoice_id: int) -> Invoice | None:
-        with self._connect() as conn:
+        with self._read_connect() as conn:
             row = conn.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
             if row is None:
                 return None
@@ -1369,7 +1430,7 @@ class DatabaseManager:
         return previous_profit
 
     def get_profit_reset_history(self, limit: int = 20) -> list[ProfitResetRecord]:
-        with self._connect() as conn:
+        with self._read_connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM profit_resets ORDER BY id DESC LIMIT ?",
                 (limit,),
@@ -1407,7 +1468,7 @@ class DatabaseManager:
             )
 
     def get_update_history(self, limit: int = 20) -> list[dict[str, str]]:
-        with self._connect() as conn:
+        with self._read_connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM update_history ORDER BY id DESC LIMIT ?",
                 (limit,),
@@ -1428,7 +1489,7 @@ class DatabaseManager:
 
     def get_dashboard_summary(self) -> dict[str, float | int | str]:
         today_prefix = datetime.now().strftime("%Y-%m-%d")
-        with self._connect() as conn:
+        with self._read_connect() as conn:
             parts_stats = conn.execute(
                 """
                 SELECT
@@ -1511,17 +1572,28 @@ class DatabaseManager:
 
         with self._db_lock:
             self.backup_database()
+            for wal_suffix in ("-wal", "-shm"):
+                Path(f"{self.db_path}{wal_suffix}").unlink(missing_ok=True)
             shutil.copy2(src, self.db_path)
             self._init_schema()
             self._seed_default_settings()
             self.update_settings({"sync_last_etag": "", "sync_last_digest": ""})
+            self._write_epoch += 1
+            self._settings_cache = None
 
     # ---- Multi-PC Cloud Sync Snapshot & Smart Merge ----
 
     def export_sync_snapshot(self) -> dict[str, Any]:
         """Export complete store catalog, stock movements, invoices, profit resets, and tombstones."""
-        settings = self.get_settings()
-        with self._connect() as conn:
+        with self._read_connect() as conn:
+            conn.execute("BEGIN")
+            s_rows = conn.execute("SELECT key, value FROM settings").fetchall()
+            settings = dict(DEFAULT_SETTINGS)
+            for sr in s_rows:
+                k = str(sr["key"])
+                v = str(sr["value"])
+                settings[k] = _unprotect_secret(v) if k in _SECRET_SETTINGS_KEYS else v
+
             part_rows = conn.execute("SELECT * FROM parts ORDER BY id ASC").fetchall()
             part_id_to_uuid = {int(r["id"]): str(r["sync_uuid"]) for r in part_rows}
 
@@ -1670,7 +1742,7 @@ class DatabaseManager:
         """Return True when incoming snapshot would overwrite or delete local records."""
         remote_parts = snapshot.get("parts") or []
         remote_tombs = snapshot.get("tombstones") or []
-        with self._connect() as conn:
+        with self._read_connect() as conn:
             local_parts = {
                 str(r["sync_uuid"]): str(r["updated_at"])
                 for r in conn.execute("SELECT sync_uuid, updated_at FROM parts").fetchall()

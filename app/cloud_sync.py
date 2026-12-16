@@ -456,6 +456,7 @@ def sync_database_with_gist(
     clean_id = _normalize_gist_id(gist_id)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+    epoch_before = getattr(db, "write_epoch", None)
     local_before = db.export_sync_snapshot()
     before_digest = snapshot_digest(local_before)
     if not clean_id:
@@ -509,8 +510,15 @@ def sync_database_with_gist(
     )
     if not_modified:
         # Check whether local DB changed concurrently while the GET was in flight (TOCTOU guard)
-        current_digest = snapshot_digest(db.export_sync_snapshot())
-        if current_digest == before_digest:
+        epoch_now = getattr(db, "write_epoch", None)
+        unchanged_locally = (
+            epoch_before is not None and epoch_now == epoch_before
+        )
+        if not unchanged_locally:
+            unchanged_locally = (
+                snapshot_digest(db.export_sync_snapshot()) == before_digest
+            )
+        if unchanged_locally:
             msg = "Up to date"
             if db.get_setting("sync_last_status", "") != msg or db.get_setting("sync_gist_id", "") != clean_id:
                 db.update_settings(
@@ -551,8 +559,15 @@ def sync_database_with_gist(
     remote_digest = snapshot_digest(remote_snap)
 
     if before_digest == remote_digest:
-        current_after_get = snapshot_digest(db.export_sync_snapshot())
-        if current_after_get == before_digest:
+        epoch_after_get = getattr(db, "write_epoch", None)
+        still_clean = (
+            epoch_before is not None and epoch_after_get == epoch_before
+        )
+        if not still_clean:
+            still_clean = (
+                snapshot_digest(db.export_sync_snapshot()) == before_digest
+            )
+        if still_clean:
             msg = "Up to date"
             settings_update = {
                 "sync_gist_id": clean_id,

@@ -147,11 +147,11 @@ class UpdatesTab(QWidget):
         info_form.setHorizontalSpacing(14)
         mode_str = "Standalone Windows App" if getattr(sys, "frozen", False) else "Python Source Mode"
         self.version_lbl = QLabel(f"v{APP_VERSION} ({mode_str})")
-        self.version_lbl.setStyleSheet("font-weight: 700; color: #2563EB;")
+        self.version_lbl.setProperty("textRole", "accent")
         self.install_dir_lbl = QLabel(str(get_app_root()))
         self.data_dir_lbl = QLabel(str(DATA_DIR))
         self.pending_restart_lbl = QLabel("Up to date — no pending restart.")
-        self.pending_restart_lbl.setStyleSheet("color: #6B7280;")
+        self.pending_restart_lbl.setProperty("textRole", "muted")
 
         info_form.addRow("Current Version:", self.version_lbl)
         info_form.addRow("App Folder:", self.install_dir_lbl)
@@ -200,7 +200,7 @@ class UpdatesTab(QWidget):
         net_card.body_layout.addLayout(token_row)
 
         self.online_status_lbl = QLabel("Ready to check GitHub Releases for updates.")
-        self.online_status_lbl.setStyleSheet("color: #4B5563;")
+        self.online_status_lbl.setProperty("textRole", "muted")
         net_card.body_layout.addWidget(self.online_status_lbl)
 
         self.release_notes_view = QTextEdit()
@@ -344,7 +344,9 @@ class UpdatesTab(QWidget):
             self.online_status_lbl.setText(
                 f"Update available: v{manifest.version} (current v{APP_VERSION})"
             )
-            self.online_status_lbl.setStyleSheet("color: #059669; font-weight: 600;")
+            self.online_status_lbl.setProperty("textRole", "success")
+            self.online_status_lbl.style().unpolish(self.online_status_lbl)
+            self.online_status_lbl.style().polish(self.online_status_lbl)
             self.install_online_btn.setEnabled(True)
             skipped = self.db.get_setting("skipped_update_version", "").strip()
             if not self._silent_check or manifest.version != skipped:
@@ -353,17 +355,23 @@ class UpdatesTab(QWidget):
             self.online_status_lbl.setText(
                 f"Up to date (latest v{manifest.version}, current v{APP_VERSION})."
             )
-            self.online_status_lbl.setStyleSheet("color: #4B5563;")
+            self.online_status_lbl.setProperty("textRole", "muted")
+            self.online_status_lbl.style().unpolish(self.online_status_lbl)
+            self.online_status_lbl.style().polish(self.online_status_lbl)
             self.install_online_btn.setEnabled(True)
 
     def _on_check_failed(self, err: str) -> None:
         self.check_online_btn.setEnabled(True)
         if self._silent_check:
             self.online_status_lbl.setText("Offline or no GitHub release published yet.")
-            self.online_status_lbl.setStyleSheet("color: #6B7280;")
+            self.online_status_lbl.setProperty("textRole", "muted")
+            self.online_status_lbl.style().unpolish(self.online_status_lbl)
+            self.online_status_lbl.style().polish(self.online_status_lbl)
             return
         self.online_status_lbl.setText(f"Update check failed: {err}")
-        self.online_status_lbl.setStyleSheet("color: #DC2626;")
+        self.online_status_lbl.setProperty("textRole", "danger")
+        self.online_status_lbl.style().unpolish(self.online_status_lbl)
+        self.online_status_lbl.style().polish(self.online_status_lbl)
 
     def _install_online(self, auto_restart: bool = False, skip_confirm: bool = False) -> None:
         if self._available_manifest is None:
@@ -411,7 +419,9 @@ class UpdatesTab(QWidget):
         self.check_online_btn.setEnabled(True)
         self.download_progress.setVisible(False)
         self.online_status_lbl.setText(f"Install failed: {err}")
-        self.online_status_lbl.setStyleSheet("color: #DC2626;")
+        self.online_status_lbl.setProperty("textRole", "danger")
+        self.online_status_lbl.style().unpolish(self.online_status_lbl)
+        self.online_status_lbl.style().polish(self.online_status_lbl)
         QMessageBox.critical(self, "Update Failed", err)
 
     def _install_from_zip(self) -> None:
@@ -518,7 +528,9 @@ class UpdatesTab(QWidget):
         self.pending_restart_lbl.setText(
             f"Update to v{result.to_version} installed ({result.files_updated} files). Restart to apply."
         )
-        self.pending_restart_lbl.setStyleSheet("color: #059669; font-weight: 700;")
+        self.pending_restart_lbl.setProperty("textRole", "success")
+        self.pending_restart_lbl.style().unpolish(self.pending_restart_lbl)
+        self.pending_restart_lbl.style().polish(self.pending_restart_lbl)
         self.restart_btn.setEnabled(True)
         self.db.update_settings({"skipped_update_version": ""})
         self.update_applied.emit()

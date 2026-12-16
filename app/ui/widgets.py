@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from app.ui.theme import ThemeSpec, get_active_theme
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -13,6 +14,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from app.ui.theme import ThemeSpec, get_active_theme
 
 
 class SectionCard(QFrame):
@@ -39,11 +42,12 @@ class SectionCard(QFrame):
         title_col.setContentsMargins(0, 0, 0, 0)
         title_col.setSpacing(2)
         self.title_lbl = QLabel(title)
-        self.title_lbl.setStyleSheet("font-size: 14px; font-weight: 700; color: #111827;")
+        self.title_lbl.setProperty("textRole", "title")
         title_col.addWidget(self.title_lbl)
 
         self.subtitle_lbl = QLabel(subtitle)
-        self.subtitle_lbl.setStyleSheet("font-size: 11.5px; color: #6B7280;")
+        self.subtitle_lbl.setProperty("textRole", "muted")
+        self.subtitle_lbl.setStyleSheet("font-size: 11.5px;")
         self.subtitle_lbl.setVisible(bool(subtitle))
         title_col.addWidget(self.subtitle_lbl)
 
@@ -53,7 +57,7 @@ class SectionCard(QFrame):
             self._root.addLayout(self.header_layout)
             divider = QFrame()
             divider.setFrameShape(QFrame.Shape.HLine)
-            divider.setStyleSheet("background-color: #F3F4F6; max-height: 1px; border: none;")
+            divider.setProperty("frameRole", "divider")
             self._root.addWidget(divider)
 
         self.body_layout = QVBoxLayout()
@@ -88,24 +92,39 @@ class StatTile(QFrame):
         dot.setFixedSize(8, 8)
         dot.setStyleSheet(f"background-color: {accent}; border-radius: 4px;")
         self.title_label = QLabel(title)
-        self.title_label.setStyleSheet("color: #6B7280; font-size: 12px; font-weight: 600;")
+        self.title_label.setProperty("textRole", "muted")
+        self.title_label.setStyleSheet("font-size: 12px; font-weight: 600;")
         top_row.addWidget(dot)
         top_row.addWidget(self.title_label)
         top_row.addStretch()
         layout.addLayout(top_row)
 
+        self._custom_value_color: str | None = None
+        t = get_active_theme()
         self.value_label = QLabel("0")
-        self.value_label.setStyleSheet(f"color: #111827; font-size: 22px; font-weight: 700;")
+        self.value_label.setStyleSheet(f"color: {t.text_primary}; font-size: 22px; font-weight: 700;")
         self.sub_label = QLabel("")
-        self.sub_label.setStyleSheet("color: #6B7280; font-size: 11.5px;")
+        self.sub_label.setProperty("textRole", "muted")
+        self.sub_label.setStyleSheet("font-size: 11.5px;")
         self.sub_label.setWordWrap(True)
         layout.addWidget(self.value_label)
         layout.addWidget(self.sub_label)
 
-    def set_value(self, value: str, subtitle: str = "", value_color: str = "#111827") -> None:
+    def set_value(
+        self,
+        value: str,
+        subtitle: str = "",
+        value_color: str | None = None,
+    ) -> None:
+        self._custom_value_color = value_color
+        resolved = value_color or get_active_theme().text_primary
         self.value_label.setText(value)
-        self.value_label.setStyleSheet(f"color: {value_color}; font-size: 22px; font-weight: 700;")
+        self.value_label.setStyleSheet(f"color: {resolved}; font-size: 22px; font-weight: 700;")
         self.sub_label.setText(subtitle)
+
+    def apply_theme(self, theme: ThemeSpec) -> None:
+        resolved = self._custom_value_color or theme.text_primary
+        self.value_label.setStyleSheet(f"color: {resolved}; font-size: 22px; font-weight: 700;")
 
 
 class ConfirmDangerDialog(QDialog):
@@ -134,25 +153,26 @@ class ConfirmDangerDialog(QDialog):
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(12)
 
+        t = get_active_theme()
         banner = QFrame()
         banner.setObjectName("DangerBanner")
         banner.setStyleSheet(
-            "QFrame#DangerBanner { background-color: #FEF2F2; border: 1px solid #FCA5A5; border-radius: 8px; padding: 10px; }"
+            f"QFrame#DangerBanner {{ background-color: {t.danger_bg}; border: 1px solid {t.danger_border}; border-radius: 8px; padding: 10px; }}"
         )
         banner_layout = QVBoxLayout(banner)
         banner_layout.setSpacing(4)
         head_lbl = QLabel(headline)
-        head_lbl.setStyleSheet("color: #991B1B; font-size: 14px; font-weight: 700;")
+        head_lbl.setStyleSheet(f"color: {t.danger_heading}; font-size: 14px; font-weight: 700;")
         head_lbl.setWordWrap(True)
         det_lbl = QLabel(details)
-        det_lbl.setStyleSheet("color: #7F1D1D; font-size: 12px;")
+        det_lbl.setStyleSheet(f"color: {t.danger_detail}; font-size: 12px;")
         det_lbl.setWordWrap(True)
         banner_layout.addWidget(head_lbl)
         banner_layout.addWidget(det_lbl)
         layout.addWidget(banner)
 
         self.confirm_cb = QCheckBox(checkbox_text)
-        self.confirm_cb.setStyleSheet("font-weight: 600; color: #111827;")
+        self.confirm_cb.setStyleSheet(f"font-weight: 600; color: {t.text_primary};")
         layout.addWidget(self.confirm_cb)
 
         btn_row = QHBoxLayout()

@@ -27,7 +27,7 @@ from app.database import DatabaseManager
 from app.import_export import export_parts_csv, export_parts_xlsx, import_parts_from_file
 from app.models import Part
 from app.ui.part_dialog import PartDialog
-from app.ui.theme import make_blue_dot_icon
+from app.ui.theme import ThemeSpec, get_active_theme, make_blue_dot_icon
 from app.ui.widgets import SectionCard
 
 
@@ -111,21 +111,13 @@ class InventoryTab(QWidget):
         self.select_all_cb.toggled.connect(self._on_select_all_toggled)
 
         self.count_badge = QLabel("0 part(s)")
-        self.count_badge.setStyleSheet(
-            "background:#F3F4F6; color:#374151; border-radius:10px; "
-            "padding:3px 10px; font-size:11.5px; font-weight:600;"
-        )
         self.new_badge_btn = QPushButton("0 New")
-        self.new_badge_btn.setIcon(make_blue_dot_icon(10, "#2563EB"))
         self.new_badge_btn.setToolTip(
             "Click to clear blue dots on selected new items (or all new items)"
         )
-        self.new_badge_btn.setStyleSheet(
-            "background:#DBEAFE; color:#1D4ED8; border:1px solid #93C5FD; "
-            "border-radius:10px; padding:3px 10px; font-size:11.5px; font-weight:700;"
-        )
         self.new_badge_btn.clicked.connect(self._mark_new_items_seen)
         self.new_badge_btn.setVisible(False)
+        self._apply_badges_theme(get_active_theme())
         self.edit_btn = QPushButton("Edit")
         self.edit_btn.clicked.connect(self.edit_selected_part)
         self.to_bill_btn = QPushButton("To Bill")
@@ -203,6 +195,11 @@ class InventoryTab(QWidget):
     def _reload_categories(self) -> None:
         current = self.category_filter.currentText()
         cats = ["All"] + list(dict.fromkeys(DEFAULT_CATEGORIES + self.db.get_categories()))
+        existing = [
+            self.category_filter.itemText(i) for i in range(self.category_filter.count())
+        ]
+        if existing == cats:
+            return
         self.category_filter.blockSignals(True)
         self.category_filter.clear()
         self.category_filter.addItems(cats)
@@ -210,10 +207,25 @@ class InventoryTab(QWidget):
         self.category_filter.setCurrentIndex(idx if idx >= 0 else 0)
         self.category_filter.blockSignals(False)
 
+    def _apply_badges_theme(self, t: ThemeSpec) -> None:
+        self._blue_dot_icon = make_blue_dot_icon(11, t.accent, t.accent_soft_border)
+        self.new_badge_btn.setIcon(make_blue_dot_icon(10, t.accent, t.accent_soft_border))
+        self.new_badge_btn.setStyleSheet(
+            f"background:{t.accent_soft}; color:{t.accent_soft_text}; "
+            f"border:1px solid {t.accent_soft_border}; "
+            "border-radius:10px; padding:3px 10px; font-size:11.5px; font-weight:700;"
+        )
+
+    def apply_theme(self, theme: ThemeSpec) -> None:
+        self._apply_badges_theme(theme)
+        self.refresh()
+
     def refresh(self) -> None:
+        t = get_active_theme()
+        self._apply_badges_theme(t)
         self._reload_categories()
         currency = self.db.get_setting("currency_symbol", "₹")
-        existing_ids = {p.id for p in self.db.list_parts() if p.id is not None}
+        existing_ids = self.db.get_all_part_ids()
         self._checked_part_ids.intersection_update(existing_ids)
         self._parts_cache = self.db.list_parts(
             search=self.search_edit.text(),
@@ -222,13 +234,14 @@ class InventoryTab(QWidget):
             new_only=self.new_only_cb.isChecked(),
         )
 
-        new_part_tint = QColor("#EFF6FF")
-        new_name_color = QColor("#1E3A8A")
+        new_part_tint = QColor(t.accent_soft)
+        new_name_color = QColor(t.accent_soft_text)
         bold_font = QFont()
         bold_font.setBold(True)
 
         self._updating_checks = True
         self.table.blockSignals(True)
+        self.table.setUpdatesEnabled(False)
         try:
             self.table.setRowCount(len(self._parts_cache))
             for r, part in enumerate(self._parts_cache):
@@ -279,13 +292,14 @@ class InventoryTab(QWidget):
                             item.setForeground(new_name_color)
                             item.setFont(bold_font)
                     if part.is_low_stock and offset == 11:
-                        item.setForeground(QColor("#DC2626"))
+                        item.setForeground(QColor(t.danger))
                         item.setFont(bold_font)
                     elif offset == 12:
-                        item.setForeground(QColor("#6B7280"))
+                        item.setForeground(QColor(t.text_muted))
                     self.table.setItem(r, offset, item)
         finally:
             self.table.blockSignals(False)
+            self.table.setUpdatesEnabled(True)
             self._updating_checks = False
 
         self._update_new_badge()
@@ -375,6 +389,7 @@ class InventoryTab(QWidget):
                             self._checked_part_ids.discard(int(part_id))
         finally:
             self.table.blockSignals(False)
+            self.table.setUpdatesEnabled(True)
             self._updating_checks = False
         self._update_selection_badge()
 
@@ -400,17 +415,18 @@ class InventoryTab(QWidget):
         self.select_all_cb.blockSignals(False)
         self._updating_checks = False
 
+        t = get_active_theme()
         if len(sel) > 0:
             self.count_badge.setText(f"{total} part(s) • {len(sel)} selected")
             self.count_badge.setStyleSheet(
-                "background:#EFF6FF; color:#1D4ED8; border:1px solid #BFDBFE; "
+                f"background:{t.accent_soft}; color:{t.accent_soft_text}; border:1px solid {t.accent_soft_border}; "
                 "border-radius:10px; padding:3px 10px; font-size:11.5px; font-weight:700;"
             )
         else:
             self.count_badge.setText(f"{total} part(s)")
             self.count_badge.setStyleSheet(
-                "background:#F3F4F6; color:#374151; border-radius:10px; "
-                "padding:3px 10px; font-size:11.5px; font-weight:600;"
+                f"background:{t.subtle_bg}; color:{t.text_secondary}; border:1px solid {t.border}; "
+                "border-radius:10px; padding:3px 10px; font-size:11.5px; font-weight:600;"
             )
 
     def _on_row_double_clicked(self, index) -> None:

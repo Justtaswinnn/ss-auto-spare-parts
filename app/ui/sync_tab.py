@@ -149,10 +149,12 @@ class SyncTab(QWidget):
         self.device_name_edit = QLineEdit()
         self.device_name_edit.setPlaceholderText("e.g. Shop Counter PC or Owner Laptop")
         self.local_counts_lbl = QLabel()
-        self.local_counts_lbl.setStyleSheet("color: #374151; font-weight: 600;")
+        self.local_counts_lbl.setProperty("textRole", "secondary")
+        self.local_counts_lbl.setStyleSheet("font-weight: 600;")
         self.last_sync_lbl = QLabel("Never synced yet")
         self.sync_status_lbl = QLabel("Not configured")
-        self.sync_status_lbl.setStyleSheet("color: #4B5563; font-weight: 600;")
+        self.sync_status_lbl.setProperty("textRole", "muted")
+        self.sync_status_lbl.setStyleSheet("font-weight: 600;")
 
         auto_row = QHBoxLayout()
         auto_row.setSpacing(12)
@@ -190,9 +192,7 @@ class SyncTab(QWidget):
             "3. On your <b>other PC</b>, paste the same token and click <b>Auto-Find Existing Sync</b> → <b>Sync Now</b>."
         )
         guide_lbl.setWordWrap(True)
-        guide_lbl.setStyleSheet(
-            "background-color: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 8px; padding: 10px; color: #334155;"
-        )
+        guide_lbl.setProperty("frameRole", "infoBox")
         setup_card.body_layout.addWidget(guide_lbl)
 
         open_token_btn = QPushButton("Get GitHub Token (Gist)")
@@ -362,6 +362,12 @@ class SyncTab(QWidget):
         """Run a silent pull/merge/push sync when auto-sync and credentials are configured."""
         if not self.auto_sync_cb.isChecked():
             return
+        if (
+            (self._sync_worker and self._sync_worker.isRunning())
+            or (self._find_worker and self._find_worker.isRunning())
+            or self._sync_prompt_open
+        ):
+            return
         if not self.token_edit.text().strip() or not self.gist_id_edit.text().strip():
             return
         self.start_sync(silent=True, create_if_missing=False)
@@ -377,13 +383,26 @@ class SyncTab(QWidget):
         self._append_log(f"Copied Private Sync Gist ID to clipboard: {gist_id}")
 
     def _set_busy(self, busy: bool) -> None:
+        if busy:
+            self._auto_timer.stop()
         for btn in (self.sync_now_btn, self.create_sync_btn, self.pull_sync_btn, self.find_gist_btn):
             btn.setEnabled(not busy)
         self.busy_changed.emit(busy)
 
     def _set_status_badge(self, text: str, color: str, announce: bool = True) -> None:
+        from app.ui.theme import get_active_theme
+
+        t = get_active_theme()
+        color_map = {
+            "#059669": t.success_text,
+            "#DC2626": t.danger,
+            "#2563EB": t.accent,
+            "#B45309": t.warning,
+            "#4B5563": t.text_muted,
+        }
+        resolved = color_map.get(color, color)
         self.sync_status_lbl.setText(text)
-        self.sync_status_lbl.setStyleSheet(f"color: {color}; font-weight: 600;")
+        self.sync_status_lbl.setStyleSheet(f"color: {resolved}; font-weight: 600;")
         if announce:
             self.sync_status_updated.emit(text)
 
@@ -552,6 +571,7 @@ class SyncTab(QWidget):
         self._pending_silent = True
         self._set_status_badge(f"Sync error: {err}", "#DC2626")
         self._append_log(f"ERROR: {err}")
+        self._configure_auto_timer()
         if not self._silent_sync:
             QMessageBox.warning(self, "Cloud Sync Failed", err)
 
