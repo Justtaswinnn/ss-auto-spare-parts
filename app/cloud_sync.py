@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import json
+import re
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -128,8 +129,41 @@ def _fetch_raw_url(raw_url: str, token: str, timeout: float = 30.0) -> str:
     if parsed.scheme != "https" or host not in _ALLOWED_RAW_HOSTS:
         raise ValueError("Blocked unsafe remote Gist raw_url host.")
     req = urllib.request.Request(raw_url, headers=_build_headers(token, accept="text/plain"), method="GET")
-    with urllib.request.urlopen(req, timeout=timeout, context=_get_ssl_context()) as resp:
-        return resp.read().decode("utf-8")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=_get_ssl_context()) as resp:
+            return resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            raise ValueError(
+                "GitHub rejected the token (401 Unauthorized). Check that your token is valid and not expired."
+            ) from exc
+        if exc.code == 403:
+            raise ValueError(
+                "GitHub denied access (403 Forbidden). Make sure your token includes 'Gists' permission."
+            ) from exc
+        if exc.code == 404:
+            raise ValueError(
+                "Sync Gist raw payload not found (404)."
+            ) from exc
+        raise ValueError(f"GitHub Sync download error (HTTP {exc.code}): {exc.reason}") from exc
+
+
+_COLLISION_INV_RE = re.compile(r"^(SS-\d{8}-\d+)-[A-Za-z0-9]{1,8}$")
+
+
+def _convergence_digest(snapshot: dict[str, Any]) -> str:
+    """Compute a convergence digest ignoring local-only invoice collision suffix tags."""
+    normalized = dict(snapshot)
+    norm_invs: list[dict[str, Any]] = []
+    for inv in snapshot.get("invoices") or []:
+        inv_copy = dict(inv)
+        inv_no = str(inv_copy.get("invoice_number") or "")
+        m = _COLLISION_INV_RE.match(inv_no)
+        if m:
+            inv_copy["invoice_number"] = m.group(1)
+        norm_invs.append(inv_copy)
+    normalized["invoices"] = norm_invs
+    return snapshot_digest(normalized)
 
 
 def snapshot_digest(snapshot: dict[str, Any]) -> str:
@@ -251,6 +285,7 @@ def fetch_gist_snapshot_conditional(
     gist_id: str,
     if_none_match: str = "",
     timeout: float = 30.0,
+    allow_public: bool = True,
 ) -> tuple[dict[str, Any] | None, str, bool, str, bool]:
     """
     Download ss_auto_parts_sync.json with optional HTTP ETag conditional check.
@@ -270,6 +305,13 @@ def fetch_gist_snapshot_conditional(
     )
     if status_code == 304:
         return None, "", False, if_none_match.strip(), True
+
+    is_public = bool(gist.get("public", False))
+    if not allow_public and is_public:
+        raise ValueError(
+            "Security check blocked sync because that Gist is Public. "
+            "Use a Secret (Private) Gist so parts, costs, and sales stay private."
+        )
 
     files = gist.get("files") or {}
     file_obj = files.get(SYNC_GIST_FILENAME)
@@ -399,6 +441,7 @@ def sync_database_with_gist(
     gist_id: str = "",
     create_if_missing: bool = False,
     timeout: float = 30.0,
+    force_new: bool = False,
 ) -> SyncOutcome:
     """
     Synchronize this PC's store database with a Private GitHub Gist.
@@ -416,7 +459,7 @@ def sync_database_with_gist(
     local_before = db.export_sync_snapshot()
     before_digest = snapshot_digest(local_before)
     if not clean_id:
-        existing = list_sync_gists(clean_token, timeout=timeout)
+        existing = [] if (force_new and create_if_missing) else list_sync_gists(clean_token, timeout=timeout)
         if existing:
             clean_id = existing[0].gist_id
             db.update_settings({"sync_gist_id": clean_id})
@@ -433,6 +476,7 @@ def sync_database_with_gist(
                     "sync_gist_id": summary.gist_id,
                     "sync_last_at": now_str,
                     "sync_last_status": msg,
+                    "sync_last_etag": "",
                     "sync_last_digest": before_digest,
                 }
             )
@@ -461,27 +505,41 @@ def sync_database_with_gist(
         clean_id,
         if_none_match=use_etag,
         timeout=timeout,
+        allow_public=False,
     )
     if not_modified:
-        msg = "Up to date"
-        if db.get_setting("sync_last_status", "") != msg or db.get_setting("sync_gist_id", "") != clean_id:
-            db.update_settings(
-                {
-                    "sync_gist_id": clean_id,
-                    "sync_last_at": now_str,
-                    "sync_last_status": msg,
-                }
+        # Check whether local DB changed concurrently while the GET was in flight (TOCTOU guard)
+        current_digest = snapshot_digest(db.export_sync_snapshot())
+        if current_digest == before_digest:
+            msg = "Up to date"
+            if db.get_setting("sync_last_status", "") != msg or db.get_setting("sync_gist_id", "") != clean_id:
+                db.update_settings(
+                    {
+                        "sync_gist_id": clean_id,
+                        "sync_last_at": now_str,
+                        "sync_last_status": msg,
+                    }
+                )
+            return SyncOutcome(
+                gist_id=clean_id,
+                status_text=msg,
+                pushed=False,
+                pulled_changes=False,
+                stats=_empty_sync_stats(),
+                synced_at=now_str,
+                remote_updated_at="",
+                summary_line=msg,
             )
-        return SyncOutcome(
-            gist_id=clean_id,
-            status_text=msg,
-            pushed=False,
-            pulled_changes=False,
-            stats=_empty_sync_stats(),
-            synced_at=now_str,
-            remote_updated_at="",
-            summary_line=msg,
+        # Local edits occurred during 304 check; fetch remote snapshot unconditionally so merge/push isn't skipped
+        remote_snap, remote_updated_at, is_public, remote_etag, _ = fetch_gist_snapshot_conditional(
+            clean_token,
+            clean_id,
+            if_none_match="",
+            timeout=timeout,
+            allow_public=False,
         )
+        local_before = db.export_sync_snapshot()
+        before_digest = snapshot_digest(local_before)
 
     assert remote_snap is not None
     if is_public:
@@ -493,31 +551,33 @@ def sync_database_with_gist(
     remote_digest = snapshot_digest(remote_snap)
 
     if before_digest == remote_digest:
-        msg = "Up to date"
-        settings_update = {
-            "sync_gist_id": clean_id,
-            "sync_last_at": now_str,
-            "sync_last_status": msg,
-            "sync_last_digest": before_digest,
-        }
-        if remote_etag:
-            settings_update["sync_last_etag"] = remote_etag
-        if (
-            db.get_setting("sync_last_status", "") != msg
-            or db.get_setting("sync_last_etag", "") != remote_etag
-            or db.get_setting("sync_last_digest", "") != before_digest
-        ):
-            db.update_settings(settings_update)
-        return SyncOutcome(
-            gist_id=clean_id,
-            status_text=msg,
-            pushed=False,
-            pulled_changes=False,
-            stats=_empty_sync_stats(),
-            synced_at=now_str,
-            remote_updated_at=remote_updated_at,
-            summary_line=msg,
-        )
+        current_after_get = snapshot_digest(db.export_sync_snapshot())
+        if current_after_get == before_digest:
+            msg = "Up to date"
+            settings_update = {
+                "sync_gist_id": clean_id,
+                "sync_last_at": now_str,
+                "sync_last_status": msg,
+                "sync_last_digest": before_digest,
+            }
+            if remote_etag:
+                settings_update["sync_last_etag"] = remote_etag
+            if (
+                db.get_setting("sync_last_status", "") != msg
+                or db.get_setting("sync_last_etag", "") != remote_etag
+                or db.get_setting("sync_last_digest", "") != before_digest
+            ):
+                db.update_settings(settings_update)
+            return SyncOutcome(
+                gist_id=clean_id,
+                status_text=msg,
+                pushed=False,
+                pulled_changes=False,
+                stats=_empty_sync_stats(),
+                synced_at=now_str,
+                remote_updated_at=remote_updated_at,
+                summary_line=msg,
+            )
 
     stats = db.merge_sync_snapshot(remote_snap, create_backup=True)
     local_after = db.export_sync_snapshot()
@@ -525,7 +585,7 @@ def sync_database_with_gist(
 
     pushed = False
     final_etag = remote_etag
-    if after_digest != remote_digest:
+    if _convergence_digest(local_after) != _convergence_digest(remote_snap):
         remote_updated_at, pushed_etag = _push_gist_with_etag(
             clean_token,
             clean_id,

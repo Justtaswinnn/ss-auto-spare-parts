@@ -48,8 +48,8 @@ class _CheckOnlineWorker(QThread):
     finished_manifest = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, url: str, token: str = "") -> None:
-        super().__init__()
+    def __init__(self, url: str, token: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
         self.url = url
         self.token = token
 
@@ -66,8 +66,14 @@ class _DownloadInstallWorker(QThread):
     completed = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, manifest: UpdateManifest, db: DatabaseManager, token: str = "") -> None:
-        super().__init__()
+    def __init__(
+        self,
+        manifest: UpdateManifest,
+        db: DatabaseManager,
+        token: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
         self.manifest = manifest
         self.db = db
         self.token = token
@@ -98,6 +104,7 @@ class UpdatesTab(QWidget):
 
     restart_requested = Signal(str)
     update_available = Signal(object)
+    update_applied = Signal()
     settings_changed = Signal()
 
     def __init__(self, db: DatabaseManager, parent: QWidget | None = None) -> None:
@@ -263,7 +270,12 @@ class UpdatesTab(QWidget):
         self.auto_check_cb.blockSignals(True)
         self.auto_check_cb.setChecked(self.db.get_setting("auto_check_updates", "1") == "1")
         self.auto_check_cb.blockSignals(False)
-        self.url_edit.setText(self.db.get_setting("update_manifest_url", ""))
+        url_val = self.db.get_setting("update_manifest_url", "")
+        if self.url_edit.text() != url_val:
+            self.url_edit.setText(url_val)
+        token_val = self.db.get_setting("github_token", "")
+        if self.token_edit.text() != token_val:
+            self.token_edit.setText(token_val)
 
     def _on_auto_check_toggled(self, checked: bool) -> None:
         self.db.update_settings({"auto_check_updates": "1" if checked else "0"})
@@ -295,6 +307,10 @@ class UpdatesTab(QWidget):
         self._install_online(auto_restart=True, skip_confirm=True)
 
     def _check_online(self, silent: bool = False) -> None:
+        if (self._check_worker and self._check_worker.isRunning()) or (
+            self._install_worker and self._install_worker.isRunning()
+        ):
+            return
         url = self.url_edit.text().strip()
         token = self.token_edit.text().strip()
         if not url:
@@ -313,7 +329,7 @@ class UpdatesTab(QWidget):
         self.install_online_btn.setEnabled(False)
         self.online_status_lbl.setText("Checking GitHub for updates...")
 
-        self._check_worker = _CheckOnlineWorker(url, token=token)
+        self._check_worker = _CheckOnlineWorker(url, token=token, parent=self)
         self._check_worker.finished_manifest.connect(self._on_check_finished)
         self._check_worker.failed.connect(self._on_check_failed)
         self._check_worker.start()
@@ -352,6 +368,8 @@ class UpdatesTab(QWidget):
     def _install_online(self, auto_restart: bool = False, skip_confirm: bool = False) -> None:
         if self._available_manifest is None:
             return
+        if self._install_worker and self._install_worker.isRunning():
+            return
         if not skip_confirm:
             reply = QMessageBox.question(
                 self,
@@ -375,6 +393,7 @@ class UpdatesTab(QWidget):
             self._available_manifest,
             self.db,
             token=token,
+            parent=self,
         )
         self._install_worker.progress.connect(self._on_download_progress)
         self._install_worker.completed.connect(self._on_update_applied)
@@ -502,6 +521,7 @@ class UpdatesTab(QWidget):
         self.pending_restart_lbl.setStyleSheet("color: #059669; font-weight: 700;")
         self.restart_btn.setEnabled(True)
         self.db.update_settings({"skipped_update_version": ""})
+        self.update_applied.emit()
         self.settings_changed.emit()
         self.refresh_history()
 
@@ -541,3 +561,14 @@ class UpdatesTab(QWidget):
             ]
             for c, val in enumerate(vals):
                 self.hist_table.setItem(r, c, QTableWidgetItem(val))
+
+    def shutdown(self) -> None:
+        """Disconnect signals and wait briefly for update workers before exit."""
+        for worker in (self._check_worker, self._install_worker):
+            if worker is not None:
+                try:
+                    worker.blockSignals(True)
+                except Exception:
+                    pass
+                if worker.isRunning():
+                    worker.wait(5000)

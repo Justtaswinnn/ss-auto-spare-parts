@@ -118,9 +118,10 @@ class DashboardTab(QWidget):
         )
         self.mov_table = QTableWidget(0, 6)
         self.mov_table.setHorizontalHeaderLabels(
-            ["Time", "Part Name", "Type", "Delta", "After", "Ref"]
+            ["Date / Time", "Part Name", "Type", "Delta", "After", "Ref"]
         )
         self.mov_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.mov_table.setColumnWidth(0, 148)
         self.mov_table.verticalHeader().setVisible(False)
         self.mov_table.verticalHeader().setDefaultSectionSize(34)
         self.mov_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -196,7 +197,7 @@ class DashboardTab(QWidget):
         for r, mov in enumerate(movements):
             delta_str = f"+{mov.quantity_change}" if mov.quantity_change > 0 else str(mov.quantity_change)
             vals = [
-                mov.created_at[11:],
+                mov.created_at,
                 mov.part_name,
                 mov.movement_type,
                 delta_str,
@@ -214,50 +215,51 @@ class DashboardTab(QWidget):
                 self.mov_table.setItem(r, c, item)
 
     def _prompt_create_password(self) -> bool:
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Set Profit Reset Password")
-        dlg.setMinimumWidth(420)
-        layout = QVBoxLayout(dlg)
-        layout.setContentsMargins(20, 18, 20, 18)
-        layout.setSpacing(12)
+        while True:
+            dlg = QDialog(self)
+            dlg.setWindowTitle("Set Profit Reset Password")
+            dlg.setMinimumWidth(420)
+            layout = QVBoxLayout(dlg)
+            layout.setContentsMargins(20, 18, 20, 18)
+            layout.setSpacing(12)
 
-        info = QLabel(
-            "No Profit Reset password has been configured yet.\n"
-            "Create a password (min 4 characters) to protect Today's Profit resets."
-        )
-        info.setWordWrap(True)
-        info.setStyleSheet("color: #374151;")
-        layout.addWidget(info)
+            info = QLabel(
+                "No Profit Reset password has been configured yet.\n"
+                "Create a password (min 4 characters) to protect Today's Profit resets."
+            )
+            info.setWordWrap(True)
+            info.setStyleSheet("color: #374151;")
+            layout.addWidget(info)
 
-        form = QFormLayout()
-        form.setVerticalSpacing(10)
-        pw1 = QLineEdit()
-        pw1.setEchoMode(QLineEdit.EchoMode.Password)
-        pw2 = QLineEdit()
-        pw2.setEchoMode(QLineEdit.EchoMode.Password)
-        form.addRow("New Password:", pw1)
-        form.addRow("Confirm Password:", pw2)
-        layout.addLayout(form)
+            form = QFormLayout()
+            form.setVerticalSpacing(10)
+            pw1 = QLineEdit()
+            pw1.setEchoMode(QLineEdit.EchoMode.Password)
+            pw2 = QLineEdit()
+            pw2.setEchoMode(QLineEdit.EchoMode.Password)
+            form.addRow("New Password:", pw1)
+            form.addRow("Confirm Password:", pw2)
+            layout.addLayout(form)
 
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.accepted.connect(dlg.accept)
-        buttons.rejected.connect(dlg.reject)
-        layout.addWidget(buttons)
+            buttons = QDialogButtonBox(
+                QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+            )
+            buttons.accepted.connect(dlg.accept)
+            buttons.rejected.connect(dlg.reject)
+            layout.addWidget(buttons)
 
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return False
-        if pw1.text() != pw2.text():
-            QMessageBox.warning(self, "Mismatch", "Passwords do not match.")
-            return False
-        try:
-            self.db.set_profit_reset_password(pw1.text())
-        except ValueError as exc:
-            QMessageBox.warning(self, "Invalid Password", str(exc))
-            return False
-        self.password_configured.emit()
-        return True
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return False
+            if pw1.text() != pw2.text():
+                QMessageBox.warning(self, "Mismatch", "Passwords do not match.")
+                continue
+            try:
+                self.db.set_profit_reset_password(pw1.text())
+            except ValueError as exc:
+                QMessageBox.warning(self, "Invalid Password", str(exc))
+                continue
+            self.password_configured.emit()
+            return True
 
     def _on_reset_profit_clicked(self) -> None:
         if not self.db.has_profit_reset_password():

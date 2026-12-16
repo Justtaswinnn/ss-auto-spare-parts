@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import threading
 import time
 from typing import Any
 
 from PySide6.QtCore import QEvent, QObject, QThread, Qt, Signal
 from PySide6.QtGui import QImage, QKeyEvent
+from PySide6.QtWidgets import QApplication, QWidget
 
 try:
     import serial
@@ -208,6 +210,21 @@ class GlobalWedgeFilter(QObject):
             return False
         if not isinstance(event, QKeyEvent):
             return False
+
+        # In Qt 6, application-level filters see each keystroke on QWindow, focused QWidget,
+        # and ancestor widgets. Process only once at the focused widget (or active window).
+        focus_w = QApplication.focusWidget()
+        if focus_w is not None:
+            if watched is not focus_w:
+                return False
+        else:
+            active_w = QApplication.activeWindow()
+            if active_w is not None:
+                if watched is not active_w:
+                    return False
+            elif not isinstance(watched, QWidget):
+                return False
+
         if event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier):
             return False
 
@@ -238,10 +255,10 @@ class SerialScannerWorker(QThread):
         super().__init__(parent)
         self.port = port
         self.baudrate = baudrate
-        self._running = True
+        self._stop_event = threading.Event()
 
     def stop(self) -> None:
-        self._running = False
+        self._stop_event.set()
 
     def run(self) -> None:
         if serial is None:
@@ -254,7 +271,7 @@ class SerialScannerWorker(QThread):
             ser = serial.Serial(self.port, baudrate=self.baudrate, timeout=0.2)
             self.status_changed.emit(True, f"Connected: {self.port} @ {self.baudrate}")
             buf = ""
-            while self._running:
+            while not self._stop_event.is_set():
                 raw_bytes = ser.read(ser.in_waiting or 1)
                 if raw_bytes:
                     chunk = raw_bytes.decode("utf-8", errors="ignore")
@@ -300,12 +317,11 @@ class CameraScannerWorker(QThread):
         super().__init__(parent)
         self.camera_index = camera_index
         self.cooldown_sec = cooldown_sec
-        self._running = True
-        self._last_code = ""
-        self._last_time = 0.0
+        self._stop_event = threading.Event()
+        self._last_seen_at: dict[str, float] = {}
 
     def stop(self) -> None:
-        self._running = False
+        self._stop_event.set()
 
     def run(self) -> None:
         if cv2 is None or zxingcpp is None:
@@ -319,13 +335,14 @@ class CameraScannerWorker(QThread):
             cap = cv2.VideoCapture(self.camera_index)
 
         if not cap.isOpened():
+            cap.release()
             self.error_occurred.emit(f"Unable to open camera #{self.camera_index}.")
             self.status_changed.emit(False, "Camera failed")
             return
 
         self.status_changed.emit(True, f"Camera #{self.camera_index} active")
         try:
-            while self._running:
+            while not self._stop_event.is_set():
                 ok, frame = cap.read()
                 if not ok or frame is None:
                     self.msleep(30)
@@ -348,9 +365,9 @@ class CameraScannerWorker(QThread):
                             (0, 220, 90),
                             2,
                         )
-                    if item.text != self._last_code or (now - self._last_time) >= self.cooldown_sec:
-                        self._last_code = item.text
-                        self._last_time = now
+                    last_t = self._last_seen_at.get(item.text, -1e9)
+                    if (now - last_t) >= self.cooldown_sec:
+                        self._last_seen_at[item.text] = now
                         self.barcode_scanned.emit(item.text, "camera")
 
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)

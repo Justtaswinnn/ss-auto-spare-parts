@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
@@ -43,6 +43,7 @@ class PartDialog(QDialog):
         self.db = db
         self.part = part
         self.saved_part_id: int | None = part.id if part else None
+        self._loaded_qty: int = part.quantity if part is not None else 0
 
         self.setWindowTitle("Edit Spare Part" if part else "Add New Spare Part")
         self.setMinimumWidth(620)
@@ -60,6 +61,7 @@ class PartDialog(QDialog):
         self.barcode_edit.setProperty("is_barcode_input", True)
         self.barcode_edit.setPlaceholderText("Scan barcode or leave blank / click Generate")
         self.barcode_edit.textChanged.connect(self._update_barcode_preview)
+        self.barcode_edit.installEventFilter(self)
         self.generate_btn = QPushButton("Generate")
         self.generate_btn.setToolTip("Generate a unique internal store barcode")
         self.generate_btn.clicked.connect(self._generate_barcode)
@@ -156,6 +158,11 @@ class PartDialog(QDialog):
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
+        for btn_role in (QDialogButtonBox.StandardButton.Save, QDialogButtonBox.StandardButton.Cancel):
+            btn = buttons.button(btn_role)
+            if btn is not None:
+                btn.setAutoDefault(False)
+                btn.setDefault(False)
         buttons.accepted.connect(self._on_save)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -227,6 +234,16 @@ class PartDialog(QDialog):
             self.barcode_preview.setPixmap(QPixmap())
             self.barcode_preview.setText(cleaned)
 
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.barcode_edit and event.type() == QEvent.Type.KeyPress:
+            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if not self.name_edit.text().strip():
+                    self.name_edit.setFocus()
+                else:
+                    self.part_number_edit.setFocus()
+                return True
+        return super().eventFilter(watched, event)
+
     def set_scanned_barcode(self, code: str) -> None:
         """Accept a barcode scanned from Serial/Camera while dialog is open."""
         self.barcode_edit.setText(normalize_scanned_barcode(code))
@@ -250,6 +267,19 @@ class PartDialog(QDialog):
             self.sell_spin.setFocus()
             return
 
+        quantity = self.qty_spin.value()
+        if self.part is not None and self.part.id is not None:
+            latest = self.db.get_part_by_id(self.part.id)
+            if latest is None:
+                QMessageBox.warning(
+                    self,
+                    "Part Deleted",
+                    "This spare part no longer exists in inventory.",
+                )
+                return
+            if quantity == self._loaded_qty and latest.quantity != self._loaded_qty:
+                quantity = latest.quantity
+
         part = Part(
             id=self.part.id if self.part else None,
             barcode=normalize_scanned_barcode(self.barcode_edit.text()),
@@ -262,7 +292,7 @@ class PartDialog(QDialog):
             cost_price=cost,
             mrp=mrp,
             selling_price=sell,
-            quantity=self.qty_spin.value(),
+            quantity=quantity,
             min_stock=self.min_stock_spin.value(),
             notes=self.notes_edit.toPlainText().strip(),
         )

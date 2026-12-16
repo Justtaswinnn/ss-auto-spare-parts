@@ -548,3 +548,113 @@ def test_cloud_sync_preserves_mrp_and_migrates_legacy_snapshots(
     assert migrated is not None
     assert migrated.mrp == pytest.approx(600.0)
     assert migrated.cost_price == pytest.approx(0.0)
+
+
+def test_sync_tombstone_equal_timestamp_uuid_merge_and_convergence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.cloud_sync import _convergence_digest, fetch_gist_snapshot_conditional
+
+    backend = _FakeGistBackend()
+    _install_fake_github(monkeypatch, backend)
+
+    pc1 = DatabaseManager(tmp_path / "tomb_eq_1.db")
+    pid = pc1.add_part(Part(barcode="UUID-1", name="Clutch Plate", quantity=5))
+    part = pc1.get_part_by_id(pid)
+    assert part is not None
+    sync_uuid = pc1.export_sync_snapshot()["parts"][0]["sync_uuid"]
+
+    # Equal-timestamp tombstone (>=) must win over live row and prevent resurrection
+    ts = part.updated_at
+    res = pc1.merge_sync_snapshot(
+        {
+            "schema_version": 2,
+            "parts": [
+                {
+                    "sync_uuid": sync_uuid,
+                    "barcode": "UUID-1",
+                    "name": "Clutch Plate",
+                    "quantity": 5,
+                    "created_at": ts,
+                    "updated_at": ts,
+                }
+            ],
+            "invoices": [],
+            "stock_movements": [],
+            "profit_resets": [],
+            "tombstones": [{"entity_type": "part", "sync_uuid": sync_uuid, "deleted_at": ts}],
+        },
+        create_backup=False,
+    )
+    assert res["parts_deleted"] == 1
+    assert pc1.get_part_by_barcode("UUID-1") is None
+
+    # Reassigning a barcode via UUID update from another PC handles collision without UNIQUE constraint error
+    pc_a = DatabaseManager(tmp_path / "col_a.db")
+    pc_a.add_part(Part(barcode="BC-X", name="Part X", selling_price=100.0, quantity=3))
+    pc_a.add_part(Part(barcode="SHARED-BC", name="Part Y", selling_price=200.0, quantity=4))
+    snap_a = pc_a.export_sync_snapshot()
+    part_x = next(p for p in snap_a["parts"] if p["name"] == "Part X")
+    part_x_modified = dict(part_x)
+    part_x_modified["barcode"] = "SHARED-BC"
+    part_x_modified["updated_at"] = "2099-01-01 00:00:00"
+    pc_a.merge_sync_snapshot(
+        {
+            "schema_version": 2,
+            "parts": [part_x_modified],
+            "invoices": [],
+            "stock_movements": [],
+            "profit_resets": [],
+            "tombstones": [],
+        },
+        create_backup=False,
+    )
+    all_parts = pc_a.list_parts()
+    assert len(all_parts) == 2
+    winner = pc_a.get_part_by_barcode("SHARED-BC")
+    assert winner is not None
+    assert winner.name == "Part X"
+
+    # Legacy profit_reset missing after_invoice_id resolves without crashing & convergence ignores -Rxxxx
+    pc_a.merge_sync_snapshot(
+        {
+            "schema_version": 2,
+            "parts": [],
+            "invoices": [],
+            "stock_movements": [],
+            "profit_resets": [{"sync_uuid": "legacy-pr-1", "reset_at": "2026-12-16 10:00:00"}],
+            "tombstones": [],
+        },
+        create_backup=False,
+    )
+    assert _convergence_digest(
+        {"invoices": [{"sync_uuid": "i1", "invoice_number": "SS-20261216-0001"}]}
+    ) == _convergence_digest(
+        {"invoices": [{"sync_uuid": "i1", "invoice_number": "SS-20261216-0001-R9999"}]}
+    )
+
+    # Public Gist must be rejected when allow_public=False before raw_url fetch
+    backend.gists["pub1"] = {
+        "id": "pub1",
+        "description": "Public Leak Test",
+        "public": True,
+        "updated_at": "2026-12-16T00:00:00Z",
+        "files": {
+            "ss_auto_parts_sync.json": {
+                "filename": "ss_auto_parts_sync.json",
+                "content": '{"parts":[]}',
+                "truncated": False,
+            }
+        },
+    }
+    with pytest.raises(ValueError, match="Public"):
+        fetch_gist_snapshot_conditional("ghp_sync_tok", "pub1", allow_public=False)
+
+    # force_new with create_if_missing=True clears sync_last_etag and creates a fresh gist even if gists exist
+    pc_fn = DatabaseManager(tmp_path / "force_new.db")
+    pc_fn.update_settings({"sync_last_etag": '"old-etag"'})
+    out_new = sync_database_with_gist(
+        pc_fn, token="ghp_sync_tok", gist_id="", create_if_missing=True, force_new=True
+    )
+    assert out_new.gist_id.startswith("gist_priv_")
+    assert pc_fn.get_setting("sync_last_etag", "") == ""

@@ -42,6 +42,7 @@ class InventoryTab(QWidget):
         super().__init__(parent)
         self.db = db
         self._parts_cache: list[Part] = []
+        self._checked_part_ids: set[int] = set()
         self._blue_dot_icon = make_blue_dot_icon(11, "#2563EB")
         self._updating_checks = False
         self._build_ui()
@@ -212,7 +213,8 @@ class InventoryTab(QWidget):
     def refresh(self) -> None:
         self._reload_categories()
         currency = self.db.get_setting("currency_symbol", "₹")
-        previously_checked = {p.id for p in self._checked_parts() if p.id is not None}
+        existing_ids = {p.id for p in self.db.list_parts() if p.id is not None}
+        self._checked_part_ids.intersection_update(existing_ids)
         self._parts_cache = self.db.list_parts(
             search=self.search_edit.text(),
             category=self.category_filter.currentText(),
@@ -238,7 +240,7 @@ class InventoryTab(QWidget):
                 )
                 chk_item.setCheckState(
                     Qt.CheckState.Checked
-                    if (part.id in previously_checked)
+                    if (part.id in self._checked_part_ids)
                     else Qt.CheckState.Unchecked
                 )
                 chk_item.setData(Qt.ItemDataRole.UserRole, part.id)
@@ -365,6 +367,12 @@ class InventoryTab(QWidget):
                 item = self.table.item(r, 0)
                 if item is not None:
                     item.setCheckState(state)
+                    part_id = item.data(Qt.ItemDataRole.UserRole)
+                    if part_id is not None:
+                        if checked:
+                            self._checked_part_ids.add(int(part_id))
+                        else:
+                            self._checked_part_ids.discard(int(part_id))
         finally:
             self.table.blockSignals(False)
             self._updating_checks = False
@@ -372,6 +380,12 @@ class InventoryTab(QWidget):
 
     def _on_item_changed(self, item: QTableWidgetItem) -> None:
         if not self._updating_checks and item.column() == 0:
+            part_id = item.data(Qt.ItemDataRole.UserRole)
+            if part_id is not None:
+                if item.checkState() == Qt.CheckState.Checked:
+                    self._checked_part_ids.add(int(part_id))
+                else:
+                    self._checked_part_ids.discard(int(part_id))
             self._update_selection_badge()
 
     def _update_selection_badge(self) -> None:
@@ -522,8 +536,11 @@ class InventoryTab(QWidget):
         )
         if not file_path:
             return
-        count = export_parts_csv(target_parts, file_path)
-        QMessageBox.information(self, "Export Complete", f"Exported {count} part(s) to CSV.")
+        try:
+            count = export_parts_csv(target_parts, file_path)
+            QMessageBox.information(self, "Export Complete", f"Exported {count} part(s) to CSV.")
+        except Exception as exc:
+            QMessageBox.critical(self, "Export Failed", f"Could not export CSV:\n{exc}")
 
     def export_xlsx(self, selected_only: bool = False) -> None:
         target_parts = self.selected_parts() if selected_only else self._parts_cache
@@ -539,5 +556,8 @@ class InventoryTab(QWidget):
         )
         if not file_path:
             return
-        count = export_parts_xlsx(target_parts, file_path)
-        QMessageBox.information(self, "Export Complete", f"Exported {count} part(s) to Excel.")
+        try:
+            count = export_parts_xlsx(target_parts, file_path)
+            QMessageBox.information(self, "Export Complete", f"Exported {count} part(s) to Excel.")
+        except Exception as exc:
+            QMessageBox.critical(self, "Export Failed", f"Could not export Excel:\n{exc}")

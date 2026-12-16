@@ -38,6 +38,7 @@ class SettingsTab(QWidget):
     def __init__(self, db: DatabaseManager, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.db = db
+        self._settings_snapshot: dict[str, str] = {}
         self._build_ui()
         self.load_settings()
 
@@ -210,6 +211,8 @@ class SettingsTab(QWidget):
             pname = p_info.printerName()
             self.printer_combo.addItem(pname, pname)
         saved_printer = s.get("receipt_default_printer", "")
+        if saved_printer and self.printer_combo.findData(saved_printer) < 0:
+            self.printer_combo.addItem(f"{saved_printer} (Offline / Saved)", saved_printer)
         pr_idx = self.printer_combo.findData(saved_printer)
         if pr_idx >= 0:
             self.printer_combo.setCurrentIndex(pr_idx)
@@ -225,10 +228,39 @@ class SettingsTab(QWidget):
         for port in list_serial_ports():
             self.serial_port_combo.addItem(f"{port['device']} - {port['description']}", port["device"])
         saved_port = s.get("serial_port", "")
+        if saved_port and self.serial_port_combo.findData(saved_port) < 0:
+            self.serial_port_combo.addItem(f"{saved_port} (Disconnected / Saved)", saved_port)
         idx = self.serial_port_combo.findData(saved_port)
         if idx >= 0:
             self.serial_port_combo.setCurrentIndex(idx)
         self.refresh_password_status()
+        self._settings_snapshot = self._raw_form_state()
+
+    def _raw_form_state(self) -> dict[str, str]:
+        return {
+            "store_name": self.store_name_edit.text(),
+            "store_address": self.store_address_edit.text(),
+            "store_phone": self.store_phone_edit.text(),
+            "store_gstin": self.store_gstin_edit.text(),
+            "currency_symbol": self.currency_edit.text(),
+            "tax_percent": f"{self.tax_spin.value():.2f}",
+            "receipt_bill_title": self.bill_title_edit.text(),
+            "receipt_show_bill_title": "1" if self.show_bill_title_cb.isChecked() else "0",
+            "receipt_paper_size": str(self.paper_size_combo.currentData() or "A5"),
+            "receipt_default_printer": str(self.printer_combo.currentData() or ""),
+            "receipt_terms": self.terms_edit.text(),
+            "receipt_footer": self.footer_edit.text(),
+            "receipt_show_actual_amount": "1" if self.show_actual_cb.isChecked() else "0",
+            "wedge_global_capture": "1" if self.wedge_global_cb.isChecked() else "0",
+            "beep_on_scan": "1" if self.beep_cb.isChecked() else "0",
+            "serial_port": str(self.serial_port_combo.currentData() or ""),
+            "serial_baudrate": self.serial_baud_combo.currentText(),
+            "serial_autoconnect": "1" if self.serial_auto_cb.isChecked() else "0",
+            "camera_index": str(self.cam_idx_spin.value()),
+        }
+
+    def has_unsaved_changes(self) -> bool:
+        return bool(self._settings_snapshot) and self._raw_form_state() != self._settings_snapshot
 
     def refresh_password_status(self) -> None:
         has_pw = self.db.has_profit_reset_password()
@@ -287,12 +319,16 @@ class SettingsTab(QWidget):
             "camera_index": str(self.cam_idx_spin.value()),
         }
         self.db.update_settings(updates)
+        self._settings_snapshot = self._raw_form_state()
         self.settings_saved.emit()
         QMessageBox.information(self, "Settings Saved", "Store and scanner settings have been updated.")
 
     def _backup_db(self) -> None:
-        path = self.db.backup_database()
-        QMessageBox.information(self, "Backup Created", f"Database backed up to:\n{path}")
+        try:
+            path = self.db.backup_database()
+            QMessageBox.information(self, "Backup Created", f"Database backed up to:\n{path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Backup Failed", f"Could not create backup:\n{exc}")
 
     def _restore_db(self) -> None:
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
@@ -312,6 +348,11 @@ class SettingsTab(QWidget):
             QMessageBox.StandardButton.No,
         )
         if reply == QMessageBox.StandardButton.Yes:
-            self.db.restore_database(file_path)
+            try:
+                self.db.restore_database(file_path)
+            except Exception as exc:
+                QMessageBox.critical(self, "Restore Failed", f"Could not restore database:\n{exc}")
+                return
+            self.load_settings()
             self.settings_saved.emit()
             QMessageBox.information(self, "Restored", "Database restored successfully.")

@@ -101,13 +101,14 @@ def compute_sha256(file_path: Path) -> str:
 
 def _safe_relpath(raw_name: str) -> PurePosixPath | None:
     """Validate an archive member path against traversal and unsafe segments."""
-    norm = raw_name.replace("\\", "/").strip("/")
+    slash_norm = (raw_name or "").replace("\\", "/")
+    if slash_norm.startswith("/"):
+        return None
+    norm = slash_norm.rstrip("/")
     if not norm:
         return None
     p = PurePosixPath(norm)
-    if p.is_absolute() or any(part in ("..", "") for part in p.parts):
-        return None
-    if ":" in p.parts[0]:
+    if p.is_absolute() or any(part in ("..", "") or ":" in part for part in p.parts):
         return None
     return p
 
@@ -140,7 +141,7 @@ def build_usb_update_package(
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     collected: list[tuple[Path, str]] = []
-    for folder_name in ("app", "assets"):
+    for folder_name in ("app", "assets", "_internal"):
         sub_dir = root / folder_name
         if sub_dir.is_dir():
             for file_path in sorted(sub_dir.rglob("*")):
@@ -153,6 +154,10 @@ def build_usb_update_package(
         candidate = root / name
         if candidate.is_file():
             collected.append((candidate, name))
+
+    for exe_path in sorted(root.glob("*.exe")):
+        if exe_path.is_file() and not _is_protected_path((exe_path.name,)):
+            collected.append((exe_path, exe_path.name))
 
     if not collected:
         raise ValueError("No application files found to package into a USB update.")
@@ -242,8 +247,8 @@ def inspect_update_folder(folder_path: Path | str) -> UpdateManifest:
             if not _is_protected_path(rel.parts):
                 files.append(rel.as_posix())
 
-    if "main.py" not in files and not any(k.startswith("app/") for k in files):
-        raise ValueError("Selected folder does not contain 'main.py' or 'app/' files.")
+    if "main.py" not in files and not any(k.startswith("app/") or k.endswith(".exe") for k in files):
+        raise ValueError("Selected folder does not contain 'main.py', 'app/', or executable files.")
 
     version = "USB Folder"
     release_notes = "Local / USB folder update"
@@ -309,7 +314,7 @@ def check_online_update(
         notes = str(payload.get("body") or "GitHub release update")
         zip_url = ""
         sha256_hex = ""
-        for asset in payload.get("assets", []):
+        for asset in (payload.get("assets") or []):
             name = str(asset.get("name", "")).lower()
             if name.endswith(".zip"):
                 # Private repos require the API asset URL + Accept: application/octet-stream
@@ -344,6 +349,8 @@ def check_online_update(
     download_url = str(payload.get("download_url", "")).strip()
     if not version or not download_url:
         raise ValueError("Manifest JSON must contain 'version' and 'download_url'.")
+    if not download_url.lower().startswith(("http://", "https://")):
+        raise ValueError("Manifest 'download_url' must start with http:// or https://")
     return UpdateManifest(
         version=version,
         download_url=download_url,
@@ -402,20 +409,24 @@ def download_update_file(
 
 
 def _backup_current_app_files(app_root: Path, backup_dir: Path) -> Path:
-    """Create a rollback snapshot of current application code/files."""
+    """Create a rollback snapshot of current application code/files (source or frozen)."""
     backup_dir.mkdir(parents=True, exist_ok=True)
-    app_dir = app_root / "app"
-    if app_dir.is_dir():
-        shutil.copytree(
-            app_dir,
-            backup_dir / "app",
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-            dirs_exist_ok=True,
-        )
+    for folder_name in ("app", "assets", "_internal"):
+        sub_dir = app_root / folder_name
+        if sub_dir.is_dir():
+            shutil.copytree(
+                sub_dir,
+                backup_dir / folder_name,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+                dirs_exist_ok=True,
+            )
     for fname in PACKAGE_TOP_FILES:
         src = app_root / fname
         if src.is_file():
             shutil.copy2(src, backup_dir / fname)
+    for exe_file in sorted(app_root.glob("*.exe")):
+        if exe_file.is_file() and not _is_protected_path((exe_file.name,)):
+            shutil.copy2(exe_file, backup_dir / exe_file.name)
     return backup_dir
 
 
@@ -489,6 +500,20 @@ def apply_update_from_source(
     if frozen and any(staging_dir.rglob("*.exe")):
         # Running frozen EXE cannot overwrite itself in-place; prepare post-exit swap script
         swap_bat = work_data_dir / "update_staging" / f"apply_swap_{stamp}.bat"
+        pending_json = work_data_dir / "update_staging" / "pending_update.json"
+        applied_json = work_data_dir / "pending_update_applied.json"
+        pending_json.write_text(
+            json.dumps(
+                {
+                    "from_version": APP_VERSION,
+                    "to_version": manifest.version,
+                    "source_type": source_type,
+                    "source_detail": str(src_path),
+                    "backup_path": str(db_backup),
+                }
+            ),
+            encoding="utf-8",
+        )
         exe_path = Path(sys.executable).resolve()
         pid = os.getpid()
         swap_bat.write_text(
@@ -496,21 +521,17 @@ def apply_update_from_source(
             f':waitloop\n'
             f'tasklist /FI "PID eq {pid}" | find "{pid}" >nul\n'
             f'if not errorlevel 1 (\n'
-            f'  timeout /t 1 /nobreak >nul\n'
+            f'  ping -n 2 127.0.0.1 >nul\n'
             f'  goto waitloop\n'
             f')\n'
             f'xcopy "{staging_dir}\\*" "{target_root}\\" /E /Y /I >nul\n'
+            f'if errorlevel 1 exit /b 1\n'
+            f'copy /Y "{pending_json}" "{applied_json}" >nul 2>&1\n'
+            f'del "{pending_json}" >nul 2>&1\n'
             f'rmdir /S /Q "{staging_dir}" >nul 2>&1\n'
             f'start "" "{exe_path}"\n'
             f'del "%~f0"\n',
             encoding="utf-8",
-        )
-        db.record_update_history(
-            from_version=APP_VERSION,
-            to_version=manifest.version,
-            source_type=source_type,
-            source_detail=str(src_path),
-            backup_path=str(db_backup),
         )
         return UpdateResult(
             from_version=APP_VERSION,
@@ -552,6 +573,26 @@ def apply_update_from_source(
         files_updated=copied,
         restart_required=True,
     )
+
+
+def finalize_pending_update_history(db: DatabaseManager) -> bool:
+    """Record pending update history written by a frozen swap batch script on restart."""
+    marker = db.db_path.parent / "pending_update_applied.json"
+    if not marker.is_file():
+        return False
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        db.record_update_history(
+            from_version=str(data.get("from_version", APP_VERSION)),
+            to_version=str(data.get("to_version", APP_VERSION)),
+            source_type=str(data.get("source_type", "online")),
+            source_detail=str(data.get("source_detail", "")),
+            backup_path=str(data.get("backup_path", "")),
+        )
+        marker.unlink(missing_ok=True)
+        return True
+    except Exception:
+        return False
 
 
 def launch_restart(swap_script_path: str = "") -> None:

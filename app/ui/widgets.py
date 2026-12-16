@@ -135,8 +135,9 @@ class ConfirmDangerDialog(QDialog):
         layout.setSpacing(12)
 
         banner = QFrame()
+        banner.setObjectName("DangerBanner")
         banner.setStyleSheet(
-            "background-color: #FEF2F2; border: 1px solid #FCA5A5; border-radius: 8px; padding: 10px;"
+            "QFrame#DangerBanner { background-color: #FEF2F2; border: 1px solid #FCA5A5; border-radius: 8px; padding: 10px; }"
         )
         banner_layout = QVBoxLayout(banner)
         banner_layout.setSpacing(4)

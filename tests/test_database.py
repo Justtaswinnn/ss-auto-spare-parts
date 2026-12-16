@@ -494,3 +494,111 @@ def test_mrp_profit_calculation_and_legacy_negative_cost_migration(tmp_path: Pat
     assert migrated_inv is not None
     assert migrated_inv.actual_total == pytest.approx(1000.0)
     assert migrated.get_dashboard_summary()["today_profit"] >= 0.0
+
+
+def test_thread_safety_same_second_profit_reset_collision_seq_and_corrupt_restore(
+    tmp_path: Path,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime
+
+    db = DatabaseManager(tmp_path / "hardened.db")
+    p1_id = db.add_part(
+        Part(
+            barcode="DUP-KEY",
+            part_number="PN-X",
+            name="Exact Barcode Part",
+            cost_price=50.0,
+            mrp=120.0,
+            selling_price=100.0,
+            quantity=50,
+        )
+    )
+    # Second part has part_number equal to first part's barcode: exact barcode column must win lookup
+    db.add_part(
+        Part(
+            barcode="OTHER-KEY",
+            part_number="DUP-KEY",
+            name="Part Number Only Match",
+            cost_price=50.0,
+            selling_price=100.0,
+            quantity=10,
+        )
+    )
+    matched = db.get_part_by_barcode("DUP-KEY")
+    assert matched is not None
+    assert matched.id == p1_id
+
+    # Same-second profit reset uses (created_at, id) comparison so same-second post-reset invoice counts
+    db.set_profit_reset_password("1234")
+    today_prefix = datetime.now().strftime("%Y%m%d")
+    inv1 = db.create_invoice([CartItem(p1_id, "DUP-KEY", "PN-X", "Exact Barcode Part", 100.0, 1, cost_price=50.0, mrp=120.0)])
+    assert db.get_dashboard_summary()["today_profit"] == pytest.approx(50.0)
+
+    db.reset_todays_profit("1234")
+    inv2 = db.create_invoice([CartItem(p1_id, "DUP-KEY", "PN-X", "Exact Barcode Part", 100.0, 2, cost_price=50.0, mrp=120.0)])
+    # Simulate both invoices and reset sharing exact same timestamp
+    import sqlite3
+
+    same_ts = inv2.created_at
+    c_upd = sqlite3.connect(db.db_path)
+    c_upd.execute("UPDATE invoices SET created_at = ? WHERE id IN (?, ?)", (same_ts, inv1.id, inv2.id))
+    c_upd.execute(
+        "UPDATE profit_resets SET reset_at = ? WHERE id = (SELECT MAX(id) FROM profit_resets)",
+        (same_ts,),
+    )
+    c_upd.commit()
+    c_upd.close()
+    db.update_settings(
+        {
+            "profit_reset_at": same_ts,
+            "profit_reset_after_invoice_id": str(inv1.id),
+        }
+    )
+    assert db.get_dashboard_summary()["today_profit"] == pytest.approx(100.0)
+
+    # Clear recent invoices also clears profit_reset_at
+    cleared_count = db.clear_recent_invoices()
+    assert cleared_count >= 2
+    assert db.get_setting("profit_reset_at", "") == ""
+    assert db.get_dashboard_summary()["today_profit"] == pytest.approx(0.0)
+
+    # Invoice numbering continues sequentially even after synced collision suffix (-0005-R9999)
+    c_seq = sqlite3.connect(db.db_path)
+    c_seq.execute(
+        "INSERT INTO invoices (invoice_number, subtotal, grand_total, created_at) VALUES (?, 10.0, 10.0, ?)",
+        (f"SS-{today_prefix}-0005-R9999", same_ts),
+    )
+    c_seq.commit()
+    c_seq.close()
+    inv_next = db.create_invoice(
+        [CartItem(p1_id, "DUP-KEY", "PN-X", "Exact Barcode Part", 100.0, 1, cost_price=50.0, mrp=120.0)]
+    )
+    assert inv_next.invoice_number == f"SS-{today_prefix}-0006"
+
+    # Concurrent worker queries do not trigger SQLite lock/thread corruption
+    def worker_op(i: int) -> int:
+        part = db.get_part_by_id(p1_id)
+        return part.quantity if part else -1
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(worker_op, range(24)))
+    assert all(q >= 0 for q in results)
+
+    # Corrupt / non-parts SQLite backup must be rejected before overwriting live DB
+    bad_file = tmp_path / "corrupt.db"
+    bad_file.write_bytes(b"not a valid sqlite database")
+    with pytest.raises(Exception):
+        db.restore_database(bad_file)
+    assert db.get_part_by_id(p1_id) is not None
+
+    empty_sqlite = tmp_path / "empty_valid.db"
+    import sqlite3
+
+    c = sqlite3.connect(empty_sqlite)
+    c.execute("CREATE TABLE unrelated (id INTEGER)")
+    c.commit()
+    c.close()
+    with pytest.raises(ValueError, match="not a valid SS Auto Spare Parts database backup"):
+        db.restore_database(empty_sqlite)
+    assert db.get_part_by_id(p1_id) is not None

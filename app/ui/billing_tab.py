@@ -326,6 +326,34 @@ class BillingTab(QWidget):
             return False
         return self._add_part_to_cart(part)
 
+    def add_part_by_id(self, part_id: int) -> bool:
+        part = self.db.get_part_by_id(part_id)
+        if part is None or part.id is None:
+            QMessageBox.warning(self, "Not Found", "Spare part not found in inventory.")
+            return False
+        return self._add_part_to_cart(part)
+
+    def sync_cart_with_db(self) -> None:
+        if not self.cart:
+            return
+        updated_cart: list[CartItem] = []
+        for item in self.cart:
+            latest = self.db.get_part_by_id(item.part_id)
+            if latest is None or latest.quantity <= 0:
+                continue
+            item.barcode = latest.barcode
+            item.part_number = latest.part_number
+            item.name = latest.name
+            item.unit_price = latest.selling_price
+            item.cost_price = latest.cost_price
+            item.mrp = latest.mrp
+            item.max_available = latest.quantity
+            if item.quantity > latest.quantity:
+                item.quantity = latest.quantity
+            updated_cart.append(item)
+        self.cart = updated_cart
+        self._refresh_cart_table()
+
     def _add_part_to_cart(self, part: Part) -> bool:
         if part.quantity <= 0:
             QMessageBox.warning(self, "Out of Stock", f"'{part.name}' is currently out of stock (Qty: 0).")
@@ -341,6 +369,10 @@ class BillingTab(QWidget):
                     )
                     return False
                 item.quantity += 1
+                item.barcode = part.barcode
+                item.part_number = part.part_number
+                item.name = part.name
+                item.unit_price = part.selling_price
                 item.max_available = part.quantity
                 item.cost_price = part.cost_price
                 item.mrp = part.mrp
@@ -377,6 +409,10 @@ class BillingTab(QWidget):
                     skipped.append(part.name)
                     continue
                 existing.quantity += 1
+                existing.barcode = part.barcode
+                existing.part_number = part.part_number
+                existing.name = part.name
+                existing.unit_price = part.selling_price
                 existing.max_available = part.quantity
                 existing.cost_price = part.cost_price
                 existing.mrp = part.mrp
@@ -426,9 +462,11 @@ class BillingTab(QWidget):
             rate_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.cart_table.setItem(r, 3, rate_item)
 
+            if item.max_available > 0 and item.quantity > item.max_available:
+                item.quantity = item.max_available
             qty_spin = QSpinBox()
             qty_spin.setRange(1, max(1, item.max_available))
-            qty_spin.setValue(item.quantity)
+            qty_spin.setValue(min(item.quantity, max(1, item.max_available)))
             qty_spin.setAlignment(Qt.AlignmentFlag.AlignRight)
             qty_spin.setMinimumHeight(28)
             qty_spin.valueChanged.connect(lambda val, row=r: self._on_qty_changed(row, val))
@@ -518,6 +556,15 @@ class BillingTab(QWidget):
         if not self.cart:
             QMessageBox.information(self, "Empty Cart", "Scan or add at least one item before checkout.")
             return
+        subtotal = round(sum(item.line_total for item in self.cart), 2)
+        if self.discount_spin.value() > subtotal:
+            QMessageBox.warning(
+                self,
+                "Invalid Discount",
+                f"Bill discount ({self.discount_spin.value():.2f}) cannot exceed subtotal ({subtotal:.2f}).",
+            )
+            self.discount_spin.setFocus()
+            return
         try:
             invoice = self.db.create_invoice(
                 cart_items=self.cart,
@@ -529,7 +576,7 @@ class BillingTab(QWidget):
                 payment_method=self.payment_combo.currentText(),
                 notes=self.notes_edit.text(),
             )
-        except ValueError as exc:
+        except Exception as exc:
             QMessageBox.warning(self, "Checkout Failed", str(exc))
             return
 
@@ -638,8 +685,11 @@ class BillingTab(QWidget):
         )
         if not file_path:
             return
-        save_receipt_pdf(inv, self.db.get_settings(), file_path)
-        QMessageBox.information(self, "Saved", f"Receipt saved to:\n{file_path}")
+        try:
+            save_receipt_pdf(inv, self.db.get_settings(), file_path)
+            QMessageBox.information(self, "Saved", f"Receipt saved to:\n{file_path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Export Failed", f"Could not save receipt PDF:\n{exc}")
 
     def _export_invoices(self) -> None:
         EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -651,5 +701,8 @@ class BillingTab(QWidget):
         )
         if not file_path:
             return
-        count = export_invoices_xlsx(self._invoices_cache, file_path)
-        QMessageBox.information(self, "Export Complete", f"Exported {count} invoice(s) to Excel.")
+        try:
+            count = export_invoices_xlsx(self._invoices_cache, file_path)
+            QMessageBox.information(self, "Export Complete", f"Exported {count} invoice(s) to Excel.")
+        except Exception as exc:
+            QMessageBox.critical(self, "Export Failed", f"Could not export invoices:\n{exc}")

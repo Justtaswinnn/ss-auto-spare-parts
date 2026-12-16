@@ -39,7 +39,7 @@ from app.ui.settings_tab import SettingsTab
 from app.ui.sync_tab import SyncTab
 from app.ui.theme import NAV_ICONS, get_brand_icon, get_brand_pixmap, make_svg_icon
 from app.ui.updates_tab import UpdatesTab
-from app.updater import launch_restart
+from app.updater import finalize_pending_update_history, launch_restart
 
 
 class MainWindow(QMainWindow):
@@ -58,6 +58,7 @@ class MainWindow(QMainWindow):
 
         self._nav_buttons: list[tuple[QPushButton, str, str, str]] = []
         self._pending_update_manifest = None
+        finalize_pending_update_history(self.db)
         self._build_ui()
         self._setup_global_wedge()
         self._apply_settings()
@@ -263,6 +264,7 @@ class MainWindow(QMainWindow):
         self.billing_tab.inventory_changed.connect(self._on_inventory_changed)
         self.billing_tab.print_preferences_saved.connect(self._on_print_preferences_saved)
         self.scan_tab.send_to_bill_requested.connect(self._send_barcode_to_bill)
+        self.scan_tab.send_part_to_bill_requested.connect(self._send_part_id_to_bill)
         self.settings_tab.settings_saved.connect(self._on_settings_saved)
         self.settings_tab.password_updated.connect(self.sync_tab.schedule_debounced_push)
         self.dashboard_tab.password_configured.connect(self.settings_tab.refresh_password_status)
@@ -270,9 +272,11 @@ class MainWindow(QMainWindow):
         self.dashboard_tab.profit_reset_completed.connect(self.sync_tab.schedule_debounced_push)
         self.updates_tab.restart_requested.connect(self._restart_application)
         self.updates_tab.update_available.connect(self._on_update_available)
+        self.updates_tab.update_applied.connect(self._on_update_applied)
         self.updates_tab.settings_changed.connect(self.sync_tab.schedule_debounced_push)
         self.sync_tab.sync_data_changed.connect(self._on_cloud_sync_data_changed)
         self.sync_tab.sync_status_updated.connect(self._on_sync_status_updated)
+        self.sync_tab.busy_changed.connect(lambda busy: self.top_sync_btn.setEnabled(not busy))
 
         # Hardware scanner signals
         self.scan_tab.serial_connect_requested.connect(self.start_serial_scanner)
@@ -303,13 +307,21 @@ class MainWindow(QMainWindow):
                     if has_new
                     else subtitle
                 )
-            elif icon_key == "updates" and self._pending_update_manifest is not None:
+            elif icon_key == "updates":
+                has_update = self._pending_update_manifest is not None
                 btn.setIcon(
                     make_svg_icon(
                         NAV_ICONS[icon_key],
                         "#FFFFFF" if active else "#9CA3AF",
                         18,
+                        badge_dot=has_update,
                     )
+                )
+                btn.setText("Updates (New)" if has_update else title)
+                btn.setToolTip(
+                    f"Update v{self._pending_update_manifest.version} available"
+                    if has_update
+                    else subtitle
                 )
             else:
                 btn.setIcon(
@@ -345,11 +357,12 @@ class MainWindow(QMainWindow):
         if app is not None:
             app.installEventFilter(self.wedge_filter)
 
-    def _apply_settings(self) -> None:
+    def _apply_settings(self, sync_tax: bool = True) -> None:
         s = self.db.get_settings()
         self.store_title_lbl.setText(s.get("store_name", APP_NAME))
         self.wedge_filter.enabled = s.get("wedge_global_capture", "1") == "1"
-        self.billing_tab.tax_spin.setValue(float(s.get("tax_percent", "18.0") or 0.0))
+        if sync_tax:
+            self.billing_tab.tax_spin.setValue(float(s.get("tax_percent", "18.0") or 0.0))
         self._refresh_scanner_pill()
 
     def _maybe_autoconnect_serial(self) -> None:
@@ -383,17 +396,23 @@ class MainWindow(QMainWindow):
     def _on_inventory_changed(self) -> None:
         self.dashboard_tab.refresh()
         self.inventory_tab.refresh()
+        self.scan_tab.refresh_current_part()
+        self.billing_tab.sync_cart_with_db()
         self._refresh_nav_badges()
         self.sync_tab.refresh_local_summary()
         self.sync_tab.schedule_debounced_push()
 
     def _on_settings_saved(self) -> None:
-        self._apply_settings()
+        self._apply_settings(sync_tax=not bool(self.billing_tab.cart))
         self.dashboard_tab.refresh()
         self.inventory_tab.refresh()
         self._refresh_nav_badges()
         self.billing_tab._refresh_cart_table()
         self.billing_tab.refresh_invoices()
+        self.settings_tab.load_settings()
+        self.sync_tab.load_settings()
+        self.updates_tab.load_settings()
+        self.scan_tab.refresh_devices()
         self.sync_tab.refresh_local_summary()
         self.sync_tab.schedule_debounced_push()
 
@@ -402,20 +421,30 @@ class MainWindow(QMainWindow):
         self.sync_tab.schedule_debounced_push()
 
     def _on_top_sync_clicked(self) -> None:
-        if not self.db.get_setting("sync_github_token", "").strip():
+        token = (
+            self.sync_tab.token_edit.text().strip()
+            or self.db.get_setting("sync_github_token", "").strip()
+        )
+        if not token:
             self._switch_page(self.stack.indexOf(self.sync_tab))
             return
         self.sync_tab.start_sync(silent=False)
 
     def _on_cloud_sync_data_changed(self) -> None:
-        self._apply_settings()
+        keep_bill_tax = bool(self.billing_tab.cart) or self.billing_tab.tax_spin.hasFocus()
+        self._apply_settings(sync_tax=not keep_bill_tax)
         self.dashboard_tab.refresh()
         self.inventory_tab.refresh()
+        self.scan_tab.refresh_current_part()
+        self.billing_tab.sync_cart_with_db()
         self._refresh_nav_badges()
         self.billing_tab.refresh_invoices()
-        self.settings_tab.load_settings()
-        self.updates_tab.load_settings()
-        self.scan_tab.baud_combo.setCurrentText(self.db.get_setting("serial_baudrate", "9600"))
+        if not self.settings_tab.has_unsaved_changes():
+            self.settings_tab.load_settings()
+        if not (self.updates_tab.url_edit.hasFocus() or self.updates_tab.token_edit.hasFocus()):
+            self.updates_tab.load_settings()
+        if not (self.serial_worker and self.serial_worker.isRunning()):
+            self.scan_tab.baud_combo.setCurrentText(self.db.get_setting("serial_baudrate", "9600"))
 
     def _on_sync_status_updated(self, status_text: str) -> None:
         self.top_sync_btn.setToolTip(f"Cloud Sync: {status_text}")
@@ -428,6 +457,10 @@ class MainWindow(QMainWindow):
     def _send_barcode_to_bill(self, code: str) -> None:
         self._switch_page(3)
         self.billing_tab.add_barcode_to_cart(code, fallback_search=False)
+
+    def _send_part_id_to_bill(self, part_id: int) -> None:
+        self._switch_page(3)
+        self.billing_tab.add_part_by_id(part_id)
 
     def _send_parts_to_bill(self, parts: list) -> None:
         self._switch_page(3)
@@ -447,13 +480,22 @@ class MainWindow(QMainWindow):
 
     def stop_serial_scanner(self) -> None:
         if self.serial_worker is not None:
-            self.serial_worker.stop()
-            self.serial_worker.wait(1500)
+            worker = self.serial_worker
             self.serial_worker = None
+            try:
+                worker.barcode_scanned.disconnect(self._on_barcode_received)
+                worker.status_changed.disconnect(self._on_serial_status)
+            except (RuntimeError, TypeError):
+                pass
+            worker.stop()
+            worker.wait(1500)
         self.scan_tab.set_serial_status(False, "Disconnected")
         self._refresh_scanner_pill()
 
     def _on_serial_status(self, connected: bool, message: str) -> None:
+        sender = self.sender()
+        if sender is not None and sender is not self.serial_worker:
+            return
         self.scan_tab.set_serial_status(connected, message)
         self._refresh_scanner_pill()
         self.statusBar().showMessage(message, 4000)
@@ -473,13 +515,23 @@ class MainWindow(QMainWindow):
 
     def stop_camera_scanner(self) -> None:
         if self.camera_worker is not None:
-            self.camera_worker.stop()
-            self.camera_worker.wait(2000)
+            worker = self.camera_worker
             self.camera_worker = None
+            try:
+                worker.frame_ready.disconnect(self.scan_tab.update_camera_frame)
+                worker.barcode_scanned.disconnect(self._on_barcode_received)
+                worker.status_changed.disconnect(self._on_camera_status)
+            except (RuntimeError, TypeError):
+                pass
+            worker.stop()
+            worker.wait(2000)
         self.scan_tab.set_camera_status(False, "Off")
         self._refresh_scanner_pill()
 
     def _on_camera_status(self, active: bool, message: str) -> None:
+        sender = self.sender()
+        if sender is not None and sender is not self.camera_worker:
+            return
         self.scan_tab.set_camera_status(active, message)
         self._refresh_scanner_pill()
         self.statusBar().showMessage(message, 4000)
@@ -491,14 +543,17 @@ class MainWindow(QMainWindow):
         if not cleaned:
             return
 
+        active_modal = QApplication.activeModalWidget()
+        if active_modal is not None:
+            if isinstance(active_modal, PartDialog):
+                if self.db.get_setting("beep_on_scan", "1") == "1":
+                    play_scan_beep()
+                active_modal.set_scanned_barcode(cleaned)
+                self.statusBar().showMessage(f"Scanned '{cleaned}' into Part dialog ({source})", 4000)
+            return
+
         if self.db.get_setting("beep_on_scan", "1") == "1":
             play_scan_beep()
-
-        active_modal = QApplication.activeModalWidget()
-        if isinstance(active_modal, PartDialog):
-            active_modal.set_scanned_barcode(cleaned)
-            self.statusBar().showMessage(f"Scanned '{cleaned}' into Part dialog ({source})", 4000)
-            return
 
         current_page = self.stack.currentWidget()
         self.statusBar().showMessage(f"Scanned '{cleaned}' via {source}", 4000)
@@ -517,9 +572,12 @@ class MainWindow(QMainWindow):
             f"Update v{manifest.version} is available on GitHub (you are on v{APP_VERSION})."
         )
         self.update_banner.setVisible(True)
-        updates_idx = self.stack.indexOf(self.updates_tab)
-        nav_btn, _, _, _ = self._nav_buttons[updates_idx]
-        nav_btn.setText("Updates (New)")
+        self._refresh_nav_badges()
+
+    def _on_update_applied(self) -> None:
+        self._pending_update_manifest = None
+        self.update_banner.hide()
+        self._refresh_nav_badges()
 
     def _on_banner_install_clicked(self) -> None:
         if self._pending_update_manifest is None:
@@ -534,11 +592,14 @@ class MainWindow(QMainWindow):
                 {"skipped_update_version": self._pending_update_manifest.version}
             )
             self.sync_tab.schedule_debounced_push()
+        self._pending_update_manifest = None
         self.update_banner.hide()
+        self._refresh_nav_badges()
 
     def _restart_application(self, swap_script_path: str) -> None:
         self.stop_serial_scanner()
         self.stop_camera_scanner()
+        self.updates_tab.shutdown()
         self.sync_tab.shutdown()
         launch_restart(swap_script_path)
         app = QApplication.instance()
@@ -548,5 +609,6 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         self.stop_serial_scanner()
         self.stop_camera_scanner()
+        self.updates_tab.shutdown()
         self.sync_tab.shutdown()
         super().closeEvent(event)

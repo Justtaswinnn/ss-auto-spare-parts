@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import tempfile
 from typing import Callable
+import uuid
 
 from PySide6.QtCore import QMarginsF, QPointF, QRectF, QSizeF, Qt, QUrl
 from PySide6.QtGui import (
@@ -1199,6 +1200,8 @@ def _build_thermal_pages(
 
     line_h = QFontMetricsF(f_body).height() + 2.0
     for lbl, val, is_b in tot_lines:
+        if pb.needs_break(line_h, bottom_reserve=10.0):
+            pb.new_page()
         yt = pb.y
         pb.add_op(
             lambda p, _pg, _tot, y0=yt, l=lbl, v=val, b=is_b: (
@@ -1208,8 +1211,13 @@ def _build_thermal_pages(
         )
         pb.advance(line_h)
 
-    add_dash(2.0, 4.0)
     gh = QFontMetricsF(f_grand).height() + 4.0
+    sv_h = (QFontMetricsF(f_bold).height() + 6.0) if total_saved > 0 else 0.0
+    grand_block_h = 6.0 + gh + 4.0 + ((sv_h + 4.0) if total_saved > 0 else 0.0)
+    if pb.needs_break(grand_block_h, bottom_reserve=10.0):
+        pb.new_page()
+
+    add_dash(2.0, 4.0)
     yg = pb.y
     pb.add_op(
         lambda p, _pg, _tot, y0=yg: (
@@ -1220,7 +1228,6 @@ def _build_thermal_pages(
     pb.advance(gh + 4.0)
 
     if total_saved > 0:
-        sv_h = QFontMetricsF(f_bold).height() + 6.0
         ysv = pb.y
         pb.add_op(
             lambda p, _pg, _tot, y0=ysv, h0=sv_h, val=_format_money(total_saved, currency): (
@@ -1237,6 +1244,8 @@ def _build_thermal_pages(
 
     words = amount_to_words(invoice.grand_total, currency)
     _, wh = _measure_text(words, f_sub, logical_w)
+    if pb.needs_break(wh + 6.0, bottom_reserve=10.0):
+        pb.new_page()
     yw = pb.y
     pb.add_op(lambda p, _pg, _tot, y0=yw, h0=wh: _draw_text(p, QRectF(0.0, y0, logical_w, h0 + 2.0), words, f_sub, _INK_MUTED))
     pb.advance(wh + 4.0)
@@ -1244,18 +1253,24 @@ def _build_thermal_pages(
     if invoice.notes:
         n_txt = f"Notes: {invoice.notes.strip()}"
         _, nh = _measure_text(n_txt, f_sub, logical_w)
+        if pb.needs_break(nh + 5.0, bottom_reserve=10.0):
+            pb.new_page()
         yn = pb.y
         pb.add_op(lambda p, _pg, _tot, y0=yn, h0=nh, t=n_txt: _draw_text(p, QRectF(0.0, y0, logical_w, h0 + 2.0), t, f_sub, _INK_MUTED))
         pb.advance(nh + 3.0)
 
     if terms_msg:
         _, tmh = _measure_text(terms_msg, f_sub, logical_w)
+        if pb.needs_break(tmh + 5.0, bottom_reserve=10.0):
+            pb.new_page()
         ytm = pb.y
         pb.add_op(lambda p, _pg, _tot, y0=ytm, h0=tmh: _draw_text(p, QRectF(0.0, y0, logical_w, h0 + 2.0), terms_msg, f_sub, _INK_FAINT, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop))
         pb.advance(tmh + 3.0)
 
-    add_dash(2.0, 4.0)
     _, fh = _measure_text(footer_msg, f_sub, logical_w)
+    if pb.needs_break(fh + 14.0, bottom_reserve=4.0):
+        pb.new_page()
+    add_dash(2.0, 4.0)
     yf = pb.y
     pb.add_op(lambda p, _pg, _tot, y0=yf, h0=fh: _draw_text(p, QRectF(0.0, y0, logical_w, h0 + 2.0), footer_msg, f_sub, _INK_MUTED, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop))
     pb.advance(fh + 8.0)
@@ -1456,9 +1471,9 @@ def build_receipt_html(
             else ""
         )
         actual_cell = (
-            f"<td align='right' style='padding:5px 3px; border:1px solid #cbd5e1; vertical-align:top; white-space:nowrap;'>"
+            f"<td align='right' style='padding:5px 3px; border:1px solid #999999; vertical-align:top; white-space:nowrap;'>"
             f"<b>{currency}{item.actual_total:,.2f}</b>"
-            f"<br><span style='color:#64748b;font-size:7pt;'>@ {currency}{item.unit_mrp:,.2f}</span></td>"
+            f"<br><span style='color:#555555;font-size:7pt;'>@ {currency}{item.unit_mrp:,.2f}</span></td>"
             if opts.show_actual_amount
             else ""
         )
@@ -1519,6 +1534,13 @@ def build_receipt_html(
         )
         + saved_after_mrp
         if opts.show_actual_amount
+        else ""
+    )
+
+    bill_disc_html = (
+        f"<tr><td style='color:#333333;'>Bill Discount:</td>"
+        f"<td align='right'>-{currency}{invoice.discount_amount:,.2f}</td></tr>"
+        if invoice.discount_amount > 0
         else ""
     )
 
@@ -1591,10 +1613,7 @@ def build_receipt_html(
                 <td style="color:#333333;">Selling Subtotal:</td>
                 <td align="right">{currency}{invoice.subtotal:,.2f}</td>
               </tr>
-              <tr>
-                <td style="color:#333333;">Bill Discount:</td>
-                <td align="right">-{currency}{invoice.discount_amount:,.2f}</td>
-              </tr>
+              {bill_disc_html}
               {saved_after_bill_disc}
               <tr>
                 <td style="color:#333333;">Tax ({invoice.tax_percent:.1f}%):</td>
@@ -2090,7 +2109,17 @@ class ReceiptPreviewDialog(QDialog):
         )
         if not file_path:
             return
-        save_receipt_pdf(self.invoice, self.settings, file_path, options=self.options)
+        try:
+            save_receipt_pdf(self.invoice, self.settings, file_path, options=self.options)
+        except Exception as exc:
+            self.status_lbl.setText(f"Could not save PDF: {exc}")
+            QMessageBox.warning(
+                self,
+                "PDF Export Failed",
+                f"Could not save bill PDF to:\n{file_path}\n\n"
+                f"Error: {exc}\nIf the file is currently open in a PDF viewer, close it or choose another filename.",
+            )
+            return
         self.status_lbl.setText(f"Saved PDF: {file_path}")
         QMessageBox.information(self, "PDF Saved", f"Bill PDF saved to:\n{file_path}")
 
@@ -2101,7 +2130,17 @@ class ReceiptPreviewDialog(QDialog):
         tmp_dir.mkdir(parents=True, exist_ok=True)
         safe_inv = safe_filename_part(self.invoice.invoice_number)
         pdf_path = tmp_dir / f"{safe_inv}_{self.options.paper_size}.pdf"
-        save_receipt_pdf(self.invoice, self.settings, pdf_path, options=self.options)
+        try:
+            save_receipt_pdf(self.invoice, self.settings, pdf_path, options=self.options)
+        except Exception:
+            # If the previous preview PDF is locked by a viewer, fall back to a fresh unique filename
+            pdf_path = tmp_dir / f"{safe_inv}_{self.options.paper_size}_{uuid.uuid4().hex[:6]}.pdf"
+            try:
+                save_receipt_pdf(self.invoice, self.settings, pdf_path, options=self.options)
+            except Exception as exc:
+                self.status_lbl.setText(f"Could not open PDF: {exc}")
+                QMessageBox.warning(self, "Open PDF Failed", f"Could not generate preview PDF:\n{exc}")
+                return
         self.status_lbl.setText(f"Opened PDF: {pdf_path}")
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(pdf_path)))
 

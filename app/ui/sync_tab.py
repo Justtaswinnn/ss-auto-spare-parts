@@ -49,12 +49,15 @@ class _SyncWorker(QThread):
         token: str,
         gist_id: str,
         create_if_missing: bool = False,
+        force_new: bool = False,
+        parent: QWidget | None = None,
     ) -> None:
-        super().__init__()
+        super().__init__(parent)
         self.db = db
         self.token = token
         self.gist_id = gist_id
         self.create_if_missing = create_if_missing
+        self.force_new = force_new
 
     def run(self) -> None:
         try:
@@ -63,6 +66,7 @@ class _SyncWorker(QThread):
                 token=self.token,
                 gist_id=self.gist_id,
                 create_if_missing=self.create_if_missing,
+                force_new=self.force_new,
             )
             self.finished_outcome.emit(outcome)
         except Exception as exc:
@@ -75,8 +79,8 @@ class _FindGistWorker(QThread):
     found_gists = Signal(list)
     failed = Signal(str)
 
-    def __init__(self, token: str) -> None:
-        super().__init__()
+    def __init__(self, token: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
         self.token = token
 
     def run(self) -> None:
@@ -92,6 +96,7 @@ class SyncTab(QWidget):
 
     sync_data_changed = Signal()
     sync_status_updated = Signal(str)
+    busy_changed = Signal(bool)
 
     def __init__(self, db: DatabaseManager, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -99,6 +104,8 @@ class SyncTab(QWidget):
         self._sync_worker: _SyncWorker | None = None
         self._find_worker: _FindGistWorker | None = None
         self._silent_sync = False
+        self._sync_prompt_open = False
+        self._had_sync_error = False
         self._pending_resync = False
         self._pending_silent = True
 
@@ -372,6 +379,7 @@ class SyncTab(QWidget):
     def _set_busy(self, busy: bool) -> None:
         for btn in (self.sync_now_btn, self.create_sync_btn, self.pull_sync_btn, self.find_gist_btn):
             btn.setEnabled(not busy)
+        self.busy_changed.emit(busy)
 
     def _set_status_badge(self, text: str, color: str, announce: bool = True) -> None:
         self.sync_status_lbl.setText(text)
@@ -384,23 +392,28 @@ class SyncTab(QWidget):
         self.log_view.append(f"[{stamp}] {message}")
 
     def _find_existing_gist(self) -> None:
+        if (self._find_worker and self._find_worker.isRunning()) or (
+            self._sync_worker and self._sync_worker.isRunning()
+        ):
+            return
         token = self.token_edit.text().strip()
         if not token:
             QMessageBox.warning(self, "Token Required", "Paste your GitHub Token first, then click Auto-Find.")
             return
-        if self._find_worker and self._find_worker.isRunning():
-            return
         self._save_form_settings()
         self._set_busy(True)
         self._set_status_badge("Searching GitHub for your Private Sync Gist...", "#2563EB")
-        self._find_worker = _FindGistWorker(token)
+        self._find_worker = _FindGistWorker(token, parent=self)
         self._find_worker.found_gists.connect(self._on_find_success)
         self._find_worker.failed.connect(self._on_find_failed)
         self._find_worker.start()
 
     def _on_find_success(self, gists: list) -> None:
         self._set_busy(False)
+        self._had_sync_error = False
         if not gists:
+            self._pending_resync = False
+            self._pending_silent = True
             self._set_status_badge("No Private Sync Gist found on this token yet.", "#B45309")
             QMessageBox.information(
                 self,
@@ -420,18 +433,30 @@ class SyncTab(QWidget):
             "Sync Gist Found",
             f"Found your Private Sync Gist:\n{best.gist_id}\n\nClick 'Sync Now' to pull store parts & invoices.",
         )
+        if self._pending_resync:
+            next_silent = self._pending_silent
+            self._pending_resync = False
+            self._pending_silent = True
+            QTimer.singleShot(50, lambda s=next_silent: self.start_sync(silent=s))
 
     def _on_find_failed(self, err: str) -> None:
         self._set_busy(False)
+        self._had_sync_error = True
+        self._pending_resync = False
+        self._pending_silent = True
         self._set_status_badge(f"Find failed: {err}", "#DC2626")
         self._append_log(f"Find error: {err}")
         QMessageBox.warning(self, "Auto-Find Failed", err)
 
     def start_sync(self, silent: bool = False, create_if_missing: bool = False) -> None:
         """Launch a non-blocking pull/merge/push sync cycle, queuing if already busy."""
-        if self._sync_worker and self._sync_worker.isRunning():
+        if (self._sync_worker and self._sync_worker.isRunning()) or (
+            self._find_worker and self._find_worker.isRunning()
+        ):
             self._pending_resync = True
             self._pending_silent = self._pending_silent and silent
+            return
+        if self._sync_prompt_open:
             return
         token, gist_id = self._save_form_settings()
         if not token:
@@ -442,20 +467,34 @@ class SyncTab(QWidget):
                     "Please paste a GitHub Token with 'gist' permission first.",
                 )
             return
+        force_new = False
         if create_if_missing and gist_id:
-            reply = QMessageBox.question(
-                self,
-                "Already Configured",
-                f"A Private Gist ID is already set ({gist_id}).\n"
-                "Do you want to sync with this existing Gist instead of creating a new one?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes,
-            )
+            self._sync_prompt_open = True
+            try:
+                reply = QMessageBox.question(
+                    self,
+                    "Already Configured",
+                    f"A Private Gist ID is already set ({gist_id}).\n"
+                    "Do you want to sync with this existing Gist instead of creating a new one?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+            finally:
+                self._sync_prompt_open = False
+            if (
+                (self._sync_worker and self._sync_worker.isRunning())
+                or (self._find_worker and self._find_worker.isRunning())
+            ):
+                self._pending_resync = True
+                self._pending_silent = self._pending_silent and silent
+                return
             if reply == QMessageBox.StandardButton.Yes:
                 create_if_missing = False
             else:
                 gist_id = ""
+                force_new = True
                 self.gist_id_edit.clear()
+                self.db.update_settings({"sync_gist_id": "", "sync_last_etag": ""})
 
         self._silent_sync = silent
         self._set_busy(True)
@@ -466,6 +505,8 @@ class SyncTab(QWidget):
             token=token,
             gist_id=gist_id,
             create_if_missing=create_if_missing,
+            force_new=force_new,
+            parent=self,
         )
         self._sync_worker.finished_outcome.connect(self._on_sync_finished)
         self._sync_worker.failed.connect(self._on_sync_failed)
@@ -473,10 +514,16 @@ class SyncTab(QWidget):
 
     def _on_sync_finished(self, outcome: SyncOutcome) -> None:
         self._set_busy(False)
+        recovered_from_error = self._had_sync_error
+        self._had_sync_error = False
         self.gist_id_edit.setText(outcome.gist_id)
         self.last_sync_lbl.setText(outcome.synced_at)
         changed_or_manual = (not self._silent_sync) or outcome.pushed or outcome.pulled_changes
-        self._set_status_badge(outcome.summary_line, "#059669", announce=changed_or_manual)
+        self._set_status_badge(
+            outcome.summary_line,
+            "#059669",
+            announce=changed_or_manual or recovered_from_error,
+        )
         if changed_or_manual:
             self._append_log(outcome.summary_line)
             self.refresh_local_summary()
@@ -500,6 +547,7 @@ class SyncTab(QWidget):
 
     def _on_sync_failed(self, err: str) -> None:
         self._set_busy(False)
+        self._had_sync_error = True
         self._pending_resync = False
         self._pending_silent = True
         self._set_status_badge(f"Sync error: {err}", "#DC2626")
@@ -512,5 +560,10 @@ class SyncTab(QWidget):
         self._auto_timer.stop()
         self._debounce_push_timer.stop()
         for worker in (self._sync_worker, self._find_worker):
-            if worker is not None and worker.isRunning():
-                worker.wait(3000)
+            if worker is not None:
+                try:
+                    worker.blockSignals(True)
+                except Exception:
+                    pass
+                if worker.isRunning():
+                    worker.wait(5000)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import math
 from pathlib import Path
 from typing import Iterable
 
@@ -109,21 +110,51 @@ def _normalize_header(text: object) -> str:
 
 
 def _parse_float(val: object, default: float = 0.0) -> float:
+    if val in (None, ""):
+        return default
     try:
-        return float(val) if val not in (None, "") else default
-    except (TypeError, ValueError):
+        num = float(val)
+        return num if math.isfinite(num) else default
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
 def _parse_int(val: object, default: int = 0) -> int:
+    if val in (None, ""):
+        return default
     try:
-        return int(float(val)) if val not in (None, "") else default
-    except (TypeError, ValueError):
+        num = float(val)
+        if not math.isfinite(num):
+            return default
+        return int(num)
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
+def _clean_code_cell(val: object) -> str:
+    """Preserve barcodes/part numbers cleanly (avoid trailing '.0' from Excel numbers or dropping '0')."""
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return str(val)
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return ""
+        return str(int(val)) if val.is_integer() else str(val).strip()
+    return str(val).strip()
+
+
+def _first_non_empty(row: dict[str, object], *keys: str) -> object:
+    for k in keys:
+        if k in row and row[k] not in (None, ""):
+            return row[k]
+    return None
+
+
 def import_parts_from_file(db: DatabaseManager, file_path: Path | str) -> dict[str, int]:
-    """Import or update parts from a CSV or XLSX file; returns added/updated/skipped counts."""
+    """Import or update parts atomically from a CSV or XLSX file; returns added/updated/skipped counts."""
     path = Path(file_path)
     suffix = path.suffix.lower()
     rows: list[dict[str, object]] = []
@@ -135,63 +166,57 @@ def import_parts_from_file(db: DatabaseManager, file_path: Path | str) -> dict[s
                 rows.append({_normalize_header(k): v for k, v in row.items()})
     elif suffix in (".xlsx", ".xlsm"):
         wb = load_workbook(path, read_only=True, data_only=True)
-        ws = wb.active
-        iter_rows = ws.iter_rows(values_only=True)
-        raw_headers = next(iter_rows, None)
-        if raw_headers:
-            headers = [_normalize_header(h) for h in raw_headers]
-            for raw_row in iter_rows:
-                row_dict = {
-                    headers[idx]: raw_row[idx] if idx < len(raw_row) else ""
-                    for idx in range(len(headers))
-                }
-                rows.append(row_dict)
-        wb.close()
+        try:
+            ws = wb.active
+            if ws is not None:
+                iter_rows = ws.iter_rows(values_only=True)
+                raw_headers = next(iter_rows, None)
+                if raw_headers:
+                    headers = [_normalize_header(h) for h in raw_headers]
+                    for raw_row in iter_rows:
+                        row_dict = {
+                            headers[idx]: raw_row[idx] if idx < len(raw_row) else ""
+                            for idx in range(len(headers))
+                        }
+                        rows.append(row_dict)
+        finally:
+            wb.close()
     else:
         raise ValueError(f"Unsupported file format: {path.suffix}. Use .csv or .xlsx.")
 
-    added = 0
-    updated = 0
+    staged_parts: list[Part] = []
     skipped = 0
 
     for row in rows:
-        name = str(row.get("name") or row.get("part_name") or "").strip()
+        name = str(_first_non_empty(row, "name", "part_name") or "").strip()
         if not name:
             skipped += 1
             continue
 
-        barcode = str(row.get("barcode") or "").strip()
-        part_number = str(row.get("part_number") or "").strip()
-        existing = None
-        if barcode:
-            existing = db.get_part_by_barcode(barcode)
-        elif part_number:
-            existing = db.get_part_by_barcode(part_number)
+        barcode = _clean_code_cell(row.get("barcode"))
+        part_number = _clean_code_cell(row.get("part_number"))
+        mrp_raw = _first_non_empty(row, "mrp", "mrp_price", "actual_price")
 
-        part = Part(
-            id=existing.id if existing else None,
-            barcode=barcode or (existing.barcode if existing else ""),
-            part_number=part_number,
-            name=name,
-            category=str(row.get("category") or "General").strip() or "General",
-            brand=str(row.get("brand") or "").strip(),
-            vehicle_compatibility=str(row.get("vehicle_compatibility") or row.get("vehicle") or "").strip(),
-            rack_location=str(row.get("rack_location") or row.get("rack") or "").strip(),
-            cost_price=max(0.0, _parse_float(row.get("cost_price"), 0.0)),
-            mrp=max(0.0, _parse_float(row.get("mrp") or row.get("mrp_price") or row.get("actual_price"), 0.0)),
-            selling_price=max(0.0, _parse_float(row.get("selling_price"), 0.0)),
-            quantity=max(0, _parse_int(row.get("quantity"), 0)),
-            min_stock=max(0, _parse_int(row.get("min_stock"), 2)),
-            notes=str(row.get("notes") or "").strip(),
+        staged_parts.append(
+            Part(
+                barcode=barcode,
+                part_number=part_number,
+                name=name,
+                category=str(row.get("category") or "General").strip() or "General",
+                brand=str(row.get("brand") or "").strip(),
+                vehicle_compatibility=str(_first_non_empty(row, "vehicle_compatibility", "vehicle") or "").strip(),
+                rack_location=str(_first_non_empty(row, "rack_location", "rack") or "").strip(),
+                cost_price=max(0.0, _parse_float(row.get("cost_price"), 0.0)),
+                mrp=max(0.0, _parse_float(mrp_raw, 0.0)),
+                selling_price=max(0.0, _parse_float(row.get("selling_price"), 0.0)),
+                quantity=max(0, _parse_int(row.get("quantity"), 0)),
+                min_stock=max(0, _parse_int(row.get("min_stock"), 2)),
+                notes=str(row.get("notes") or "").strip(),
+            )
         )
-        if existing:
-            db.update_part(part)
-            updated += 1
-        else:
-            db.add_part(part)
-            added += 1
 
-    return {"added": added, "updated": updated, "skipped": skipped}
+    counts = db.import_parts_batch(staged_parts)
+    return {"added": counts["added"], "updated": counts["updated"], "skipped": skipped}
 
 
 def export_invoices_xlsx(invoices: Iterable[Invoice], file_path: Path | str) -> int:

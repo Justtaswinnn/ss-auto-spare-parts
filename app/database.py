@@ -1,6 +1,9 @@
 """SQLite persistence layer for SS AUTO SPARE PARTS."""
 
+import base64
 from contextlib import contextmanager
+import ctypes
+from ctypes import wintypes
 from datetime import datetime
 import hashlib
 import hmac
@@ -10,6 +13,8 @@ from pathlib import Path
 import shutil
 import socket
 import sqlite3
+import sys
+import threading
 from typing import Any, Iterator
 import uuid
 
@@ -31,28 +36,109 @@ from app.models import (
 )
 
 
+_SECRET_SETTINGS_KEYS = ("sync_github_token", "github_token")
+_DPAPI_PREFIX = "dpapi:"
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [
+        ("cbData", wintypes.DWORD),
+        ("pbData", ctypes.POINTER(ctypes.c_byte)),
+    ]
+
+
+def _protect_secret(plaintext: str) -> str:
+    """Encrypt a local credential at rest using Windows DPAPI when available."""
+    raw = str(plaintext or "")
+    if not raw or raw.startswith(_DPAPI_PREFIX) or sys.platform != "win32":
+        return raw
+    try:
+        data = raw.encode("utf-8")
+        buf = ctypes.create_string_buffer(data, len(data))
+        in_blob = _DATA_BLOB(
+            len(data),
+            ctypes.cast(buf, ctypes.POINTER(ctypes.c_byte)),
+        )
+        out_blob = _DATA_BLOB()
+        ok = ctypes.windll.crypt32.CryptProtectData(
+            ctypes.byref(in_blob),
+            None,
+            None,
+            None,
+            None,
+            0,
+            ctypes.byref(out_blob),
+        )
+        if not ok:
+            return raw
+        try:
+            encrypted = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+            return _DPAPI_PREFIX + base64.b64encode(encrypted).decode("ascii")
+        finally:
+            ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+    except Exception:
+        return raw
+
+
+def _unprotect_secret(stored: str) -> str:
+    """Decrypt a DPAPI-protected credential (falls back cleanly for legacy plaintext)."""
+    raw = str(stored or "")
+    if not raw.startswith(_DPAPI_PREFIX):
+        return raw
+    if sys.platform != "win32":
+        return ""
+    try:
+        encrypted = base64.b64decode(raw[len(_DPAPI_PREFIX) :].encode("ascii"))
+        buf = ctypes.create_string_buffer(encrypted, len(encrypted))
+        in_blob = _DATA_BLOB(
+            len(encrypted),
+            ctypes.cast(buf, ctypes.POINTER(ctypes.c_byte)),
+        )
+        out_blob = _DATA_BLOB()
+        ok = ctypes.windll.crypt32.CryptUnprotectData(
+            ctypes.byref(in_blob),
+            None,
+            None,
+            None,
+            None,
+            0,
+            ctypes.byref(out_blob),
+        )
+        if not ok:
+            return ""
+        try:
+            return ctypes.string_at(out_blob.pbData, out_blob.cbData).decode("utf-8")
+        finally:
+            ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+    except Exception:
+        return ""
+
+
 class DatabaseManager:
     """Handles all SQLite database operations with transactional safety."""
 
     def __init__(self, db_path: Path | str = DB_PATH) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._db_lock = threading.RLock()
         self._init_schema()
         self._seed_default_settings()
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        try:
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+        with self._db_lock:
+            conn = sqlite3.connect(self.db_path, timeout=15.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 15000")
+            conn.execute("PRAGMA foreign_keys = ON")
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
@@ -303,6 +389,20 @@ class DatabaseManager:
                             "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
                             (ts_key, "1970-01-01 00:00:01"),
                         )
+            # Upgrade any legacy plaintext PAT tokens to DPAPI-protected storage
+            for sec_key in _SECRET_SETTINGS_KEYS:
+                sec_row = conn.execute(
+                    "SELECT value FROM settings WHERE key = ?", (sec_key,)
+                ).fetchone()
+                if sec_row:
+                    sec_val = str(sec_row["value"] or "")
+                    if sec_val and not sec_val.startswith(_DPAPI_PREFIX):
+                        protected = _protect_secret(sec_val)
+                        if protected != sec_val:
+                            conn.execute(
+                                "UPDATE settings SET value = ? WHERE key = ?",
+                                (protected, sec_key),
+                            )
 
     @staticmethod
     def _now_iso() -> str:
@@ -337,18 +437,24 @@ class DatabaseManager:
             rows = conn.execute("SELECT key, value FROM settings").fetchall()
         merged = dict(DEFAULT_SETTINGS)
         for row in rows:
-            merged[row["key"]] = row["value"]
+            key = str(row["key"])
+            val = str(row["value"])
+            merged[key] = _unprotect_secret(val) if key in _SECRET_SETTINGS_KEYS else val
         return merged
 
     def get_setting(self, key: str, default: str = "") -> str:
         with self._connect() as conn:
             row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
         if row is not None:
-            return str(row["value"])
+            val = str(row["value"])
+            return _unprotect_secret(val) if key in _SECRET_SETTINGS_KEYS else val
         return DEFAULT_SETTINGS.get(key, default)
 
     def update_settings(self, updates: dict[str, str]) -> None:
-        payload = {k: str(v) for k, v in updates.items()}
+        payload = {
+            k: (_protect_secret(str(v)) if k in _SECRET_SETTINGS_KEYS else str(v))
+            for k, v in updates.items()
+        }
         now = self._now_iso()
         syncable_keys_present = [k for k in payload if k in SYNCABLE_SETTINGS_KEYS]
         with self._connect() as conn:
@@ -436,106 +542,164 @@ class DatabaseManager:
         if int(part.min_stock) < 0:
             raise ValueError("Minimum stock cannot be negative.")
 
-    def add_part(self, part: Part, mark_new: bool = True) -> int:
+    def _insert_part_in_conn(
+        self, conn: sqlite3.Connection, part: Part, now: str, mark_new: bool = True
+    ) -> int:
         self._validate_part_fields(part)
-        now = self._now_iso()
         barcode_val = self._normalize_barcode(part.barcode)
         part_uuid = self._new_sync_uuid()
         is_new_flag = 1 if (mark_new or part.is_new) else 0
-        with self._connect() as conn:
-            cursor = conn.execute(
-                """
-                INSERT INTO parts (
-                    barcode, part_number, name, category, brand,
-                    vehicle_compatibility, rack_location, cost_price, mrp,
-                    selling_price, quantity, min_stock, notes, created_at, updated_at, sync_uuid, is_new
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    barcode_val,
-                    part.part_number.strip(),
-                    part.name.strip(),
-                    part.category.strip() or "General",
-                    part.brand.strip(),
-                    part.vehicle_compatibility.strip(),
-                    part.rack_location.strip(),
-                    float(part.cost_price),
-                    float(part.mrp),
-                    float(part.selling_price),
-                    int(part.quantity),
-                    int(part.min_stock),
-                    part.notes.strip(),
-                    now,
-                    now,
-                    part_uuid,
-                    is_new_flag,
-                ),
+        cursor = conn.execute(
+            """
+            INSERT INTO parts (
+                barcode, part_number, name, category, brand,
+                vehicle_compatibility, rack_location, cost_price, mrp,
+                selling_price, quantity, min_stock, notes, created_at, updated_at, sync_uuid, is_new
             )
-            part_id = int(cursor.lastrowid)
-            if part.quantity != 0:
-                conn.execute(
-                    """
-                    INSERT INTO stock_movements (
-                        part_id, movement_type, quantity_change, quantity_after,
-                        reference, note, created_at, sync_uuid
-                    )
-                    VALUES (?, 'IN', ?, ?, 'INITIAL', 'Initial stock entry', ?, ?)
-                    """,
-                    (part_id, int(part.quantity), int(part.quantity), now, self._new_sync_uuid()),
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                barcode_val,
+                part.part_number.strip(),
+                part.name.strip(),
+                part.category.strip() or "General",
+                part.brand.strip(),
+                part.vehicle_compatibility.strip(),
+                part.rack_location.strip(),
+                float(part.cost_price),
+                float(part.mrp),
+                float(part.selling_price),
+                int(part.quantity),
+                int(part.min_stock),
+                part.notes.strip(),
+                now,
+                now,
+                part_uuid,
+                is_new_flag,
+            ),
+        )
+        part_id = int(cursor.lastrowid)
+        if part.quantity != 0:
+            conn.execute(
+                """
+                INSERT INTO stock_movements (
+                    part_id, movement_type, quantity_change, quantity_after,
+                    reference, note, created_at, sync_uuid
                 )
+                VALUES (?, 'IN', ?, ?, 'INITIAL', 'Initial stock entry', ?, ?)
+                """,
+                (part_id, int(part.quantity), int(part.quantity), now, self._new_sync_uuid()),
+            )
         return part_id
 
-    def update_part(self, part: Part) -> None:
+    def _update_part_in_conn(self, conn: sqlite3.Connection, part: Part, now: str) -> None:
         if part.id is None:
             raise ValueError("Part ID is required for update.")
         self._validate_part_fields(part)
-        now = self._now_iso()
         barcode_val = self._normalize_barcode(part.barcode)
-        with self._connect() as conn:
-            existing = conn.execute("SELECT quantity FROM parts WHERE id = ?", (part.id,)).fetchone()
-            if existing is None:
-                raise ValueError(f"Part ID {part.id} does not exist.")
-            old_qty = int(existing["quantity"])
-            new_qty = int(part.quantity)
+        existing = conn.execute("SELECT quantity FROM parts WHERE id = ?", (part.id,)).fetchone()
+        if existing is None:
+            raise ValueError(f"Part ID {part.id} does not exist.")
+        old_qty = int(existing["quantity"])
+        new_qty = int(part.quantity)
+        conn.execute(
+            """
+            UPDATE parts
+            SET barcode = ?, part_number = ?, name = ?, category = ?, brand = ?,
+                vehicle_compatibility = ?, rack_location = ?, cost_price = ?, mrp = ?,
+                selling_price = ?, quantity = ?, min_stock = ?, notes = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                barcode_val,
+                part.part_number.strip(),
+                part.name.strip(),
+                part.category.strip() or "General",
+                part.brand.strip(),
+                part.vehicle_compatibility.strip(),
+                part.rack_location.strip(),
+                float(part.cost_price),
+                float(part.mrp),
+                float(part.selling_price),
+                new_qty,
+                int(part.min_stock),
+                part.notes.strip(),
+                now,
+                part.id,
+            ),
+        )
+        if new_qty != old_qty:
+            delta = new_qty - old_qty
             conn.execute(
                 """
-                UPDATE parts
-                SET barcode = ?, part_number = ?, name = ?, category = ?, brand = ?,
-                    vehicle_compatibility = ?, rack_location = ?, cost_price = ?, mrp = ?,
-                    selling_price = ?, quantity = ?, min_stock = ?, notes = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    barcode_val,
-                    part.part_number.strip(),
-                    part.name.strip(),
-                    part.category.strip() or "General",
-                    part.brand.strip(),
-                    part.vehicle_compatibility.strip(),
-                    part.rack_location.strip(),
-                    float(part.cost_price),
-                    float(part.mrp),
-                    float(part.selling_price),
-                    new_qty,
-                    int(part.min_stock),
-                    part.notes.strip(),
-                    now,
-                    part.id,
-                ),
-            )
-            if new_qty != old_qty:
-                delta = new_qty - old_qty
-                conn.execute(
-                    """
-                    INSERT INTO stock_movements (
-                        part_id, movement_type, quantity_change, quantity_after,
-                        reference, note, created_at, sync_uuid
-                    )
-                    VALUES (?, 'ADJUST', ?, ?, 'MANUAL_EDIT', 'Stock edited via part details', ?, ?)
-                    """,
-                    (part.id, delta, new_qty, now, self._new_sync_uuid()),
+                INSERT INTO stock_movements (
+                    part_id, movement_type, quantity_change, quantity_after,
+                    reference, note, created_at, sync_uuid
                 )
+                VALUES (?, 'ADJUST', ?, ?, 'MANUAL_EDIT', 'Stock edited via part details', ?, ?)
+                """,
+                (part.id, delta, new_qty, now, self._new_sync_uuid()),
+            )
+
+    def add_part(self, part: Part, mark_new: bool = True) -> int:
+        now = self._now_iso()
+        with self._connect() as conn:
+            return self._insert_part_in_conn(conn, part, now, mark_new=mark_new)
+
+    def update_part(self, part: Part) -> None:
+        now = self._now_iso()
+        with self._connect() as conn:
+            self._update_part_in_conn(conn, part, now)
+
+    def import_parts_batch(self, parts: list[Part]) -> dict[str, int]:
+        """Atomically import or update a batch of validated parts in one transaction."""
+        now = self._now_iso()
+        added = 0
+        updated = 0
+        with self._connect() as conn:
+            for idx, part in enumerate(parts, start=1):
+                try:
+                    self._validate_part_fields(part)
+                    bc = (part.barcode or "").strip()
+                    pn = (part.part_number or "").strip()
+                    existing_row = None
+                    if bc:
+                        existing_row = conn.execute(
+                            "SELECT * FROM parts WHERE barcode = ? LIMIT 1",
+                            (bc,),
+                        ).fetchone()
+                    elif pn:
+                        existing_row = conn.execute(
+                            "SELECT * FROM parts WHERE part_number = ? ORDER BY id ASC LIMIT 1",
+                            (pn,),
+                        ).fetchone()
+
+                    if existing_row is not None:
+                        existing_part = self._row_to_part(existing_row)
+                        merged = Part(
+                            id=existing_part.id,
+                            barcode=bc or existing_part.barcode,
+                            part_number=pn,
+                            name=part.name,
+                            category=part.category,
+                            brand=part.brand,
+                            vehicle_compatibility=part.vehicle_compatibility,
+                            rack_location=part.rack_location,
+                            cost_price=part.cost_price,
+                            mrp=part.mrp,
+                            selling_price=part.selling_price,
+                            quantity=part.quantity,
+                            min_stock=part.min_stock,
+                            notes=part.notes,
+                        )
+                        self._update_part_in_conn(conn, merged, now)
+                        updated += 1
+                    else:
+                        self._insert_part_in_conn(conn, part, now, mark_new=True)
+                        added += 1
+                except Exception as exc:
+                    raise ValueError(f"Row {idx} ('{part.name}'): {exc}") from exc
+        return {"added": added, "updated": updated}
 
     def delete_part(self, part_id: int) -> None:
         now = self._now_iso()
@@ -576,8 +740,13 @@ class DatabaseManager:
             return None
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM parts WHERE barcode = ? OR part_number = ? LIMIT 1",
-                (cleaned, cleaned),
+                """
+                SELECT * FROM parts
+                WHERE barcode = ? OR part_number = ?
+                ORDER BY CASE WHEN barcode = ? THEN 0 ELSE 1 END, id ASC
+                LIMIT 1
+                """,
+                (cleaned, cleaned, cleaned),
             ).fetchone()
         return self._row_to_part(row) if row else None
 
@@ -771,14 +940,20 @@ class DatabaseManager:
 
     def _next_invoice_number(self, conn: sqlite3.Connection) -> str:
         today_prefix = datetime.now().strftime("SS-%Y%m%d-")
-        row = conn.execute(
-            "SELECT invoice_number FROM invoices WHERE invoice_number LIKE ? ORDER BY id DESC LIMIT 1",
+        rows = conn.execute(
+            "SELECT invoice_number FROM invoices WHERE invoice_number LIKE ?",
             (f"{today_prefix}%",),
-        ).fetchone()
-        if row is None:
-            return f"{today_prefix}0001"
-        last_num = str(row["invoice_number"]).split("-")[-1]
-        seq = int(last_num) + 1 if last_num.isdigit() else 1
+        ).fetchall()
+        existing_numbers = {str(r["invoice_number"]) for r in rows}
+        max_seq = 0
+        for inv_no in existing_numbers:
+            suffix = inv_no[len(today_prefix) :]
+            seq_token = suffix.split("-", 1)[0]
+            if seq_token.isdigit():
+                max_seq = max(max_seq, int(seq_token))
+        seq = max_seq + 1
+        while f"{today_prefix}{seq:04d}" in existing_numbers:
+            seq += 1
         return f"{today_prefix}{seq:04d}"
 
     def create_invoice(
@@ -832,7 +1007,10 @@ class DatabaseManager:
                     part_mrps[item.part_id] = max(0.0, float(row["mrp"] or 0.0))
 
                 part_name_db, avail = stock_by_part[item.part_id]
-                item_mrp = part_mrps.get(item.part_id, 0.0)
+                raw_item_mrp = float(item.mrp or 0.0)
+                if not math.isfinite(raw_item_mrp) or raw_item_mrp < 0.0:
+                    raise ValueError(f"MRP cannot be negative for '{part_name_db}'.")
+                item_mrp = part_mrps.get(item.part_id, 0.0) or raw_item_mrp
                 net_unit_rate = unit_price * (1.0 - item_disc / 100.0)
                 if item_mrp > 0.0 and net_unit_rate > item_mrp + 1e-6:
                     raise ValueError(
@@ -845,8 +1023,8 @@ class DatabaseManager:
                     )
 
             subtotal = round(sum(item.line_total for item in cart_items), 2)
-            discount = max(0.0, min(overall_disc, subtotal))
-            taxable = max(0.0, subtotal - discount)
+            discount = round(max(0.0, min(overall_disc, subtotal)), 2)
+            taxable = max(0.0, round(subtotal - discount, 2))
             tax_amt = round(taxable * (tax_pct / 100.0), 2)
             grand_total = round(taxable + tax_amt, 2)
             invoice_no = self._next_invoice_number(conn)
@@ -1057,12 +1235,17 @@ class DatabaseManager:
             conn.execute("DELETE FROM invoices")
             for row in inv_rows:
                 self._record_tombstone(conn, "invoice", str(row["sync_uuid"] or ""), now)
-            conn.execute(
-                """
-                INSERT INTO settings (key, value) VALUES ('profit_reset_after_invoice_id', '0')
-                ON CONFLICT(key) DO UPDATE SET value = '0'
-                """
-            )
+            for k, v in (
+                ("profit_reset_after_invoice_id", "0"),
+                ("profit_reset_at", ""),
+            ):
+                conn.execute(
+                    """
+                    INSERT INTO settings (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (k, v),
+                )
         return deleted
 
     # ---- Profit Password & Reset ----
@@ -1113,18 +1296,20 @@ class DatabaseManager:
                 """
                 SELECT COALESCE(SUM(subtotal - discount_amount), 0.0) AS net_sales
                 FROM invoices
-                WHERE created_at LIKE ? AND id > ?
+                WHERE created_at LIKE ?
+                  AND (created_at > ? OR (created_at = ? AND id > ?))
                 """,
-                (f"{today_prefix}%", reset_after_id),
+                (f"{today_prefix}%", reset_at, reset_at, reset_after_id),
             ).fetchone()
             cogs_row = conn.execute(
                 """
                 SELECT COALESCE(SUM(ii.quantity * ii.cost_price), 0.0) AS total_cogs
                 FROM invoice_items ii
                 JOIN invoices inv ON inv.id = ii.invoice_id
-                WHERE inv.created_at LIKE ? AND inv.id > ?
+                WHERE inv.created_at LIKE ?
+                  AND (inv.created_at > ? OR (inv.created_at = ? AND inv.id > ?))
                 """,
-                (f"{today_prefix}%", reset_after_id),
+                (f"{today_prefix}%", reset_at, reset_at, reset_after_id),
             ).fetchone()
             active_reset_at = reset_at
         else:
@@ -1281,21 +1466,55 @@ class DatabaseManager:
     def backup_database(self, destination_dir: Path | str | None = None) -> Path:
         dest_dir = Path(destination_dir) if destination_dir else (self.db_path.parent / "backups")
         dest_dir.mkdir(parents=True, exist_ok=True)
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        backup_path = dest_dir / f"ss_auto_parts_backup_{timestamp}.db"
-        with sqlite3.connect(self.db_path) as src_conn, sqlite3.connect(backup_path) as dst_conn:
-            src_conn.backup(dst_conn)
+        with self._db_lock:
+            now_dt = datetime.now()
+            timestamp = now_dt.strftime("%Y%m%d_%H%M%S")
+            backup_path = dest_dir / f"ss_auto_parts_backup_{timestamp}.db"
+            if backup_path.exists():
+                backup_path = dest_dir / f"ss_auto_parts_backup_{timestamp}_{now_dt.strftime('%f')}.db"
+            seq = 2
+            while backup_path.exists():
+                backup_path = dest_dir / f"ss_auto_parts_backup_{timestamp}_{now_dt.strftime('%f')}_{seq}.db"
+                seq += 1
+            src_conn = sqlite3.connect(self.db_path, timeout=15.0)
+            dst_conn = sqlite3.connect(backup_path, timeout=15.0)
+            try:
+                src_conn.execute("PRAGMA busy_timeout = 15000")
+                src_conn.backup(dst_conn)
+                dst_conn.commit()
+            finally:
+                dst_conn.close()
+                src_conn.close()
         return backup_path
 
     def restore_database(self, source_path: Path | str) -> None:
         src = Path(source_path)
-        if not src.exists():
+        if not src.exists() or not src.is_file():
             raise FileNotFoundError(f"Backup file not found: {src}")
-        self.backup_database()
-        shutil.copy2(src, self.db_path)
-        self._init_schema()
-        self._seed_default_settings()
-        self.update_settings({"sync_last_etag": "", "sync_last_digest": ""})
+        # Validate backup integrity and required schema BEFORE overwriting live DB
+        check_conn: sqlite3.Connection | None = None
+        try:
+            check_conn = sqlite3.connect(f"file:{src.resolve()}?mode=ro", uri=True, timeout=5.0)
+            chk = check_conn.execute("PRAGMA quick_check").fetchone()
+            if not chk or str(chk[0]).lower() != "ok":
+                raise ValueError("Selected backup file failed SQLite integrity verification.")
+            tbl = check_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'parts'"
+            ).fetchone()
+            if tbl is None:
+                raise ValueError("Selected file is not a valid SS Auto Spare Parts database backup.")
+        except sqlite3.DatabaseError as exc:
+            raise ValueError(f"Selected file is not a valid SQLite database: {exc}") from exc
+        finally:
+            if check_conn is not None:
+                check_conn.close()
+
+        with self._db_lock:
+            self.backup_database()
+            shutil.copy2(src, self.db_path)
+            self._init_schema()
+            self._seed_default_settings()
+            self.update_settings({"sync_last_etag": "", "sync_last_digest": ""})
 
     # ---- Multi-PC Cloud Sync Snapshot & Smart Merge ----
 
@@ -1468,7 +1687,7 @@ class DatabaseManager:
             etype = str(rt.get("entity_type") or "")
             suuid = str(rt.get("sync_uuid") or "")
             del_at = str(rt.get("deleted_at") or "")
-            if etype == "part" and suuid in local_parts and del_at > local_parts[suuid]:
+            if etype == "part" and suuid in local_parts and del_at >= local_parts[suuid]:
                 return True
             if etype == "invoice" and suuid in local_invs and del_at >= local_invs[suuid]:
                 return True
@@ -1566,32 +1785,38 @@ class DatabaseManager:
         uuid_remap: dict[str, str] = {}
         added = updated = deleted = 0
 
-        for rp in remote_parts:
-            r_uuid = str(rp.get("sync_uuid") or "").strip()
-            r_name = str(rp.get("name") or "").strip()
-            r_updated = str(rp.get("updated_at") or "")
-            if not r_uuid or not r_name:
-                continue
+        def _part_tie_tuple(
+            name: str,
+            sell: float,
+            cost: float,
+            mrp: float,
+            qty: int,
+            min_stock: int,
+            bc: str | None,
+            part_no: str,
+            cat: str,
+            brand: str,
+            veh: str,
+            rack: str,
+            notes: str,
+        ) -> tuple:
+            return (
+                name,
+                round(float(sell), 2),
+                round(float(cost), 2),
+                round(float(mrp), 2),
+                int(qty),
+                int(min_stock),
+                bc or "",
+                part_no,
+                cat,
+                brand,
+                veh,
+                rack,
+                notes,
+            )
 
-            del_at = tombstones.get(("part", r_uuid), "")
-            if del_at and del_at >= r_updated:
-                existing = by_uuid.get(r_uuid)
-                if existing and del_at > str(existing["updated_at"]):
-                    conn.execute("DELETE FROM parts WHERE id = ?", (existing["id"],))
-                    by_uuid.pop(r_uuid, None)
-                    old_bc = (existing["barcode"] or "").strip()
-                    if old_bc and by_barcode.get(old_bc) is existing:
-                        by_barcode.pop(old_bc, None)
-                    deleted += 1
-                continue
-
-            r_bc = (str(rp.get("barcode") or "").strip()) or None
-            local_match = by_uuid.get(r_uuid)
-            matched_by_barcode = False
-            if local_match is None and r_bc and r_bc in by_barcode:
-                local_match = by_barcode[r_bc]
-                matched_by_barcode = True
-
+        def _extract_remote_fields(rp: dict[str, Any]) -> tuple:
             r_cost = float(rp.get("cost_price") or 0.0)
             r_sell = float(rp.get("selling_price") or 0.0)
             if "mrp" in rp:
@@ -1602,7 +1827,164 @@ class DatabaseManager:
                     r_cost = 0.0
                 else:
                     r_mrp = 0.0
+            r_bc = (str(rp.get("barcode") or "").strip()) or None
+            return (
+                r_bc,
+                str(rp.get("part_number") or "").strip(),
+                str(rp.get("name") or "").strip(),
+                str(rp.get("category") or "General").strip() or "General",
+                str(rp.get("brand") or "").strip(),
+                str(rp.get("vehicle_compatibility") or "").strip(),
+                str(rp.get("rack_location") or "").strip(),
+                r_cost,
+                r_mrp,
+                r_sell,
+                int(rp.get("quantity") or 0),
+                int(rp.get("min_stock") or 2),
+                str(rp.get("notes") or "").strip(),
+            )
 
+        def _apply_update(
+            local_match: sqlite3.Row,
+            target_uuid: str,
+            r_updated: str,
+            fields: tuple,
+            matched_by_barcode: bool,
+        ) -> bool:
+            (
+                r_bc,
+                r_part_no,
+                r_name,
+                r_cat,
+                r_brand,
+                r_veh,
+                r_rack,
+                r_cost,
+                r_mrp,
+                r_sell,
+                r_qty,
+                r_min_stock,
+                r_notes,
+            ) = fields
+            l_uuid = str(local_match["sync_uuid"])
+            old_bc = (local_match["barcode"] or "").strip()
+            safe_bc = r_bc
+            if safe_bc and safe_bc in by_barcode and int(by_barcode[safe_bc]["id"]) != int(local_match["id"]):
+                other = by_barcode[safe_bc]
+                other_updated = str(other["updated_at"] or "")
+                # If remote record is strictly newer (or wins same-second tie-break), free barcode from older local holder;
+                # otherwise keep existing holder's barcode rather than wiping incoming winner arbitrarily.
+                if r_updated > other_updated:
+                    conn.execute("UPDATE parts SET barcode = NULL WHERE id = ?", (int(other["id"]),))
+                    by_barcode.pop(safe_bc, None)
+                    ref_other = conn.execute("SELECT * FROM parts WHERE id = ?", (other["id"],)).fetchone()
+                    if ref_other:
+                        by_uuid[str(ref_other["sync_uuid"])] = ref_other
+                else:
+                    safe_bc = None
+            if matched_by_barcode and l_uuid != target_uuid:
+                by_uuid.pop(l_uuid, None)
+                uuid_remap[l_uuid] = target_uuid
+            conn.execute(
+                """
+                UPDATE parts
+                SET barcode = ?, part_number = ?, name = ?, category = ?, brand = ?,
+                    vehicle_compatibility = ?, rack_location = ?, cost_price = ?, mrp = ?,
+                    selling_price = ?, quantity = ?, min_stock = ?, notes = ?,
+                    updated_at = ?, sync_uuid = ?
+                WHERE id = ?
+                """,
+                (
+                    safe_bc,
+                    r_part_no,
+                    r_name,
+                    r_cat,
+                    r_brand,
+                    r_veh,
+                    r_rack,
+                    r_cost,
+                    r_mrp,
+                    r_sell,
+                    r_qty,
+                    r_min_stock,
+                    r_notes,
+                    r_updated,
+                    target_uuid,
+                    int(local_match["id"]),
+                ),
+            )
+            refetched = conn.execute("SELECT * FROM parts WHERE id = ?", (local_match["id"],)).fetchone()
+            if refetched:
+                by_uuid[target_uuid] = refetched
+                if old_bc and by_barcode.get(old_bc) is not None and int(by_barcode[old_bc]["id"]) == int(local_match["id"]):
+                    by_barcode.pop(old_bc, None)
+                if safe_bc:
+                    by_barcode[safe_bc] = refetched
+            return True
+
+        # Pass 1: apply remote tombstones & update all parts matching by sync_uuid first
+        # (releases swapped/changed barcodes cleanly before Pass 2 barcode fallback matching).
+        unmatched_remote: list[dict[str, Any]] = []
+        for rp in remote_parts:
+            r_uuid = str(rp.get("sync_uuid") or "").strip()
+            r_name = str(rp.get("name") or "").strip()
+            r_updated = str(rp.get("updated_at") or "")
+            if not r_uuid or not r_name:
+                continue
+
+            del_at = tombstones.get(("part", r_uuid), "")
+            if del_at and del_at >= r_updated:
+                existing = by_uuid.get(r_uuid)
+                if existing and del_at >= str(existing["updated_at"] or ""):
+                    conn.execute("DELETE FROM parts WHERE id = ?", (existing["id"],))
+                    by_uuid.pop(r_uuid, None)
+                    old_bc = (existing["barcode"] or "").strip()
+                    if old_bc and by_barcode.get(old_bc) is not None and int(by_barcode[old_bc]["id"]) == int(existing["id"]):
+                        by_barcode.pop(old_bc, None)
+                    deleted += 1
+                continue
+
+            local_match = by_uuid.get(r_uuid)
+            if local_match is None:
+                unmatched_remote.append(rp)
+                continue
+
+            fields = _extract_remote_fields(rp)
+            r_bc, r_part_no, _, r_cat, r_brand, r_veh, r_rack, r_cost, r_mrp, r_sell, r_qty, r_min_stock, r_notes = fields
+            l_updated = str(local_match["updated_at"] or "")
+            should_apply = r_updated > l_updated
+            if not should_apply and r_updated == l_updated:
+                r_tup = _part_tie_tuple(
+                    r_name, r_sell, r_cost, r_mrp, r_qty, r_min_stock, r_bc, r_part_no, r_cat, r_brand, r_veh, r_rack, r_notes
+                )
+                l_tup = _part_tie_tuple(
+                    str(local_match["name"] or ""),
+                    float(local_match["selling_price"] or 0.0),
+                    float(local_match["cost_price"] or 0.0),
+                    float(local_match["mrp"] or 0.0) if "mrp" in local_match.keys() else 0.0,
+                    int(local_match["quantity"] or 0),
+                    int(local_match["min_stock"] or 2),
+                    (local_match["barcode"] or "").strip() or None,
+                    str(local_match["part_number"] or ""),
+                    str(local_match["category"] or "General"),
+                    str(local_match["brand"] or ""),
+                    str(local_match["vehicle_compatibility"] or ""),
+                    str(local_match["rack_location"] or ""),
+                    str(local_match["notes"] or ""),
+                )
+                should_apply = r_tup > l_tup
+            if should_apply:
+                _apply_update(local_match, r_uuid, r_updated, fields, matched_by_barcode=False)
+                updated += 1
+
+        # Pass 2: match remaining remote parts by barcode fallback or insert new parts
+        for rp in unmatched_remote:
+            r_uuid = str(rp.get("sync_uuid") or "").strip()
+            r_updated = str(rp.get("updated_at") or "")
+            fields = _extract_remote_fields(rp)
+            r_bc, r_part_no, r_name, r_cat, r_brand, r_veh, r_rack, r_cost, r_mrp, r_sell, r_qty, r_min_stock, r_notes = fields
+
+            local_match = by_barcode[r_bc] if (r_bc and r_bc in by_barcode) else None
             if local_match is None:
                 conn.execute(
                     """
@@ -1616,18 +1998,18 @@ class DatabaseManager:
                     """,
                     (
                         r_bc,
-                        str(rp.get("part_number") or "").strip(),
+                        r_part_no,
                         r_name,
-                        str(rp.get("category") or "General").strip() or "General",
-                        str(rp.get("brand") or "").strip(),
-                        str(rp.get("vehicle_compatibility") or "").strip(),
-                        str(rp.get("rack_location") or "").strip(),
+                        r_cat,
+                        r_brand,
+                        r_veh,
+                        r_rack,
                         r_cost,
                         r_mrp,
                         r_sell,
-                        int(rp.get("quantity") or 0),
-                        int(rp.get("min_stock") or 2),
-                        str(rp.get("notes") or "").strip(),
+                        r_qty,
+                        r_min_stock,
+                        r_notes,
                         str(rp.get("created_at") or r_updated or self._now_iso()),
                         r_updated or self._now_iso(),
                         r_uuid,
@@ -1643,53 +2025,32 @@ class DatabaseManager:
 
             l_uuid = str(local_match["sync_uuid"])
             l_updated = str(local_match["updated_at"] or "")
-            if r_updated > l_updated:
-                old_bc = (local_match["barcode"] or "").strip()
-                # Avoid UNIQUE(barcode) collisions if another local row holds r_bc
-                safe_bc = r_bc
-                if safe_bc and safe_bc in by_barcode and int(by_barcode[safe_bc]["id"]) != int(local_match["id"]):
-                    safe_bc = None
-                target_uuid = r_uuid
-                if matched_by_barcode and l_uuid != r_uuid:
-                    by_uuid.pop(l_uuid, None)
-                    uuid_remap[l_uuid] = target_uuid
-                conn.execute(
-                    """
-                    UPDATE parts
-                    SET barcode = ?, part_number = ?, name = ?, category = ?, brand = ?,
-                        vehicle_compatibility = ?, rack_location = ?, cost_price = ?, mrp = ?,
-                        selling_price = ?, quantity = ?, min_stock = ?, notes = ?,
-                        updated_at = ?, sync_uuid = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        safe_bc,
-                        str(rp.get("part_number") or "").strip(),
-                        r_name,
-                        str(rp.get("category") or "General").strip() or "General",
-                        str(rp.get("brand") or "").strip(),
-                        str(rp.get("vehicle_compatibility") or "").strip(),
-                        str(rp.get("rack_location") or "").strip(),
-                        r_cost,
-                        r_mrp,
-                        r_sell,
-                        int(rp.get("quantity") or 0),
-                        int(rp.get("min_stock") or 2),
-                        str(rp.get("notes") or "").strip(),
-                        r_updated,
-                        target_uuid,
-                        int(local_match["id"]),
-                    ),
+            should_apply = r_updated > l_updated
+            if not should_apply and r_updated == l_updated:
+                r_tup = _part_tie_tuple(
+                    r_name, r_sell, r_cost, r_mrp, r_qty, r_min_stock, r_bc, r_part_no, r_cat, r_brand, r_veh, r_rack, r_notes
                 )
-                refetched = conn.execute("SELECT * FROM parts WHERE id = ?", (local_match["id"],)).fetchone()
-                if refetched:
-                    by_uuid[target_uuid] = refetched
-                    if old_bc and by_barcode.get(old_bc) is local_match:
-                        by_barcode.pop(old_bc, None)
-                    if safe_bc:
-                        by_barcode[safe_bc] = refetched
+                l_tup = _part_tie_tuple(
+                    str(local_match["name"] or ""),
+                    float(local_match["selling_price"] or 0.0),
+                    float(local_match["cost_price"] or 0.0),
+                    float(local_match["mrp"] or 0.0) if "mrp" in local_match.keys() else 0.0,
+                    int(local_match["quantity"] or 0),
+                    int(local_match["min_stock"] or 2),
+                    (local_match["barcode"] or "").strip() or None,
+                    str(local_match["part_number"] or ""),
+                    str(local_match["category"] or "General"),
+                    str(local_match["brand"] or ""),
+                    str(local_match["vehicle_compatibility"] or ""),
+                    str(local_match["rack_location"] or ""),
+                    str(local_match["notes"] or ""),
+                )
+                should_apply = r_tup > l_tup
+
+            if should_apply:
+                _apply_update(local_match, r_uuid, r_updated, fields, matched_by_barcode=True)
                 updated += 1
-            elif matched_by_barcode and r_uuid != l_uuid:
+            elif r_uuid != l_uuid:
                 uuid_remap[r_uuid] = l_uuid
 
         # Enforce any remote tombstones against remaining local parts
@@ -1699,12 +2060,15 @@ class DatabaseManager:
             local_part = by_uuid.get(suuid)
             if local_part is None:
                 continue
-            if del_at > str(local_part["updated_at"] or ""):
+            if del_at >= str(local_part["updated_at"] or ""):
                 conn.execute("DELETE FROM parts WHERE id = ?", (local_part["id"],))
                 by_uuid.pop(suuid, None)
+                old_bc = (local_part["barcode"] or "").strip()
+                if old_bc and by_barcode.get(old_bc) is not None and int(by_barcode[old_bc]["id"]) == int(local_part["id"]):
+                    by_barcode.pop(old_bc, None)
                 deleted += 1
             else:
-                # Re-edited more recently than deletion; clear stale tombstone
+                # Re-edited strictly more recently than deletion; clear stale tombstone
                 conn.execute(
                     "DELETE FROM sync_tombstones WHERE entity_type = 'part' AND sync_uuid = ?",
                     (suuid,),
@@ -1915,11 +2279,7 @@ class DatabaseManager:
             if inv_row is not None:
                 after_id = int(inv_row["id"])
             else:
-                max_row = conn.execute(
-                    "SELECT COALESCE(MAX(id), 0) AS max_id FROM invoices WHERE created_at <= ?",
-                    (r_reset_at,),
-                ).fetchone()
-                after_id = int(max_row["max_id"]) if max_row else 0
+                after_id = 0
             for k, v in (
                 ("profit_reset_at", r_reset_at),
                 ("profit_reset_after_invoice_id", str(after_id)),
@@ -1969,7 +2329,7 @@ class DatabaseManager:
             l_ts = local_settings.get(f"sync_setting_ts_{key}", "").strip()
 
             should_apply = False
-            if r_ts and r_ts > l_ts:
+            if r_ts and (r_ts > l_ts or (r_ts == l_ts and r_val > l_val)):
                 should_apply = True
             elif not r_ts and not l_ts and l_val == DEFAULT_SETTINGS.get(key, "") and r_val != l_val:
                 should_apply = True

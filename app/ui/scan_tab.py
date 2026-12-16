@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QRadioButton,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QTableWidget,
@@ -37,6 +38,7 @@ class ScanTab(QWidget):
 
     inventory_changed = Signal()
     send_to_bill_requested = Signal(str)
+    send_part_to_bill_requested = Signal(int)
     serial_connect_requested = Signal(str, int)
     serial_disconnect_requested = Signal()
     camera_start_requested = Signal(int)
@@ -208,6 +210,9 @@ class ScanTab(QWidget):
             "Camera preview is off.\nClick 'Start Camera' above to scan barcodes with your webcam."
         )
         self.camera_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.camera_preview.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored
+        )
         self.camera_preview.setMinimumSize(340, 260)
         self.camera_preview.setStyleSheet(
             "background:#111827; color:#9CA3AF; border-radius:8px; padding:14px; font-size:12px;"
@@ -234,11 +239,16 @@ class ScanTab(QWidget):
         self.serial_port_combo.clear()
         ports = list_serial_ports()
         if not ports:
-            self.serial_port_combo.addItem("No COM ports detected", "")
+            if current:
+                self.serial_port_combo.addItem(f"{current} (Disconnected)", current)
+            else:
+                self.serial_port_combo.addItem("No COM ports detected", "")
             return
         for p in ports:
             self.serial_port_combo.addItem(f"{p['device']} - {p['description']}", p["device"])
         if current:
+            if self.serial_port_combo.findData(current) < 0:
+                self.serial_port_combo.addItem(f"{current} (Disconnected)", current)
             idx = self.serial_port_combo.findData(current)
             if idx >= 0:
                 self.serial_port_combo.setCurrentIndex(idx)
@@ -306,6 +316,8 @@ class ScanTab(QWidget):
             )
 
     def update_camera_frame(self, qimg: QImage) -> None:
+        if not self._camera_running:
+            return
         pix = QPixmap.fromImage(qimg).scaled(
             self.camera_preview.size(),
             Qt.AspectRatioMode.KeepAspectRatio,
@@ -347,6 +359,9 @@ class ScanTab(QWidget):
                         self.inventory_changed.emit()
                         if part:
                             self._display_part(part, f"Added ({source})")
+                            self._append_log(
+                                source, cleaned, f"{part.name} [Added]", str(part.quantity)
+                            )
             return
 
         step = self.step_qty_spin.value()
@@ -417,8 +432,23 @@ class ScanTab(QWidget):
                 self._display_part(updated, "Edited")
             self.inventory_changed.emit()
 
+    def refresh_current_part(self) -> None:
+        if self._current_part is None or self._current_part.id is None:
+            return
+        latest = self.db.get_part_by_id(self._current_part.id)
+        if latest is None:
+            self._current_part = None
+            self.edit_part_btn.setEnabled(False)
+            self.add_to_bill_btn.setEnabled(False)
+            self.part_title_lbl.setText("Selected part was deleted")
+            self.part_meta_lbl.setText("This item is no longer present in inventory.")
+            return
+        self._display_part(latest, "Updated")
+
     def _send_current_to_bill(self) -> None:
-        if self._current_part and (self._current_part.barcode or self._current_part.part_number):
+        if self._current_part is not None and self._current_part.id is not None:
+            self.send_part_to_bill_requested.emit(self._current_part.id)
+        elif self._current_part and (self._current_part.barcode or self._current_part.part_number):
             self.send_to_bill_requested.emit(
                 self._current_part.barcode or self._current_part.part_number
             )
