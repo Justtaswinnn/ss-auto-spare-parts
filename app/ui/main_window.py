@@ -65,6 +65,7 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1100, 700)
 
         self._nav_buttons: list[tuple[QPushButton, str, str, str]] = []
+        self._nav_icon_cache: dict[tuple, object] = {}
         self._pending_update_manifest = None
         finalize_pending_update_history(self.db)
         initial_theme = self.db.get_setting("app_theme", "classic_blue")
@@ -287,6 +288,28 @@ class MainWindow(QMainWindow):
 
         self._switch_page(0)
 
+    def _get_nav_icon(
+        self,
+        icon_key: str,
+        color: str,
+        badge_dot: bool = False,
+        dot_color: str = "#3B82F6",
+        dot_border: str = "#111827",
+    ):
+        key = (icon_key, color, badge_dot, dot_color, dot_border)
+        icon = self._nav_icon_cache.get(key)
+        if icon is None:
+            icon = make_svg_icon(
+                NAV_ICONS[icon_key],
+                color,
+                18,
+                badge_dot=badge_dot,
+                dot_color=dot_color,
+                dot_border=dot_border,
+            )
+            self._nav_icon_cache[key] = icon
+        return icon
+
     def _refresh_nav_badges(self) -> None:
         t = get_active_theme()
         new_count = self.db.count_new_parts()
@@ -297,10 +320,9 @@ class MainWindow(QMainWindow):
             if icon_key == "inventory":
                 has_new = new_count > 0
                 btn.setIcon(
-                    make_svg_icon(
-                        NAV_ICONS[icon_key],
+                    self._get_nav_icon(
+                        icon_key,
                         icon_color,
-                        18,
                         badge_dot=has_new,
                         dot_color=t.accent,
                         dot_border=t.sidebar_bg,
@@ -315,10 +337,9 @@ class MainWindow(QMainWindow):
             elif icon_key == "updates":
                 has_update = self._pending_update_manifest is not None
                 btn.setIcon(
-                    make_svg_icon(
-                        NAV_ICONS[icon_key],
+                    self._get_nav_icon(
+                        icon_key,
                         icon_color,
-                        18,
                         badge_dot=has_update,
                         dot_color=t.accent,
                         dot_border=t.sidebar_bg,
@@ -331,13 +352,7 @@ class MainWindow(QMainWindow):
                     else subtitle
                 )
             else:
-                btn.setIcon(
-                    make_svg_icon(
-                        NAV_ICONS[icon_key],
-                        icon_color,
-                        18,
-                    )
-                )
+                btn.setIcon(self._get_nav_icon(icon_key, icon_color))
 
     def _switch_page(self, index: int) -> None:
         if not (0 <= index < self.stack.count()):
@@ -642,4 +657,5 @@ class MainWindow(QMainWindow):
         self.stop_camera_scanner()
         self.updates_tab.shutdown()
         self.sync_tab.shutdown()
+        self._nav_icon_cache.clear()
         super().closeEvent(event)

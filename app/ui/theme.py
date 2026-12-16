@@ -85,9 +85,6 @@ def make_blue_dot_icon(
     return QIcon(pixmap)
 
 
-_SVG_ICON_CACHE: dict[tuple, QIcon] = {}
-
-
 def make_svg_icon(
     svg_inner: str,
     color: str = "#94A3B8",
@@ -97,11 +94,6 @@ def make_svg_icon(
     dot_border: str = "#111827",
 ) -> QIcon:
     """Render a crisp Lucide-style 24x24 SVG icon into a QIcon with optional notification dot."""
-    app = QApplication.instance()
-    cache_key = (id(app), svg_inner, color, size, badge_dot, dot_color, dot_border)
-    cached = _SVG_ICON_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
     svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" '
         f'viewBox="0 0 24 24" fill="none" stroke="{color}" '
@@ -120,12 +112,7 @@ def make_svg_icon(
         painter.setBrush(QColor(dot_color))
         painter.drawEllipse(QRectF(size - dot_d - 0.5, 0.5, dot_d, dot_d))
     painter.end()
-    icon = QIcon(pixmap)
-    if app is not None:
-        if len(_SVG_ICON_CACHE) > 256:
-            _SVG_ICON_CACHE.clear()
-        _SVG_ICON_CACHE[cache_key] = icon
-    return icon
+    return QIcon(pixmap)
 
 
 def get_brand_pixmap(size: int = 40) -> QPixmap:
