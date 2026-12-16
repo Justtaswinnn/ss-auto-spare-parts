@@ -16,6 +16,7 @@ class Part:
     vehicle_compatibility: str = ""
     rack_location: str = ""
     cost_price: float = 0.0
+    mrp: float = 0.0
     selling_price: float = 0.0
     quantity: int = 0
     min_stock: int = 2
@@ -25,13 +26,18 @@ class Part:
     is_new: bool = False
 
     @property
+    def effective_mrp(self) -> float:
+        """Return printed MRP when set, otherwise fall back to selling price."""
+        return round(self.mrp if self.mrp > 0 else self.selling_price, 2)
+
+    @property
     def is_low_stock(self) -> bool:
         """Return True when quantity is at or below the minimum stock threshold."""
         return self.quantity <= self.min_stock
 
     @property
     def stock_value(self) -> float:
-        """Return total cost value of remaining units."""
+        """Return total purchase cost value of remaining units."""
         return round(self.cost_price * max(self.quantity, 0), 2)
 
 
@@ -64,11 +70,22 @@ class CartItem:
     max_available: int = 0
     discount_percent: float = 0.0
     cost_price: float = 0.0
+    mrp: float = 0.0
+
+    @property
+    def unit_mrp(self) -> float:
+        """Return printed unit MRP (never leaks purchase cost if MRP is unset)."""
+        return round(self.mrp if self.mrp > 0 else self.unit_price, 2)
+
+    @property
+    def mrp_total(self) -> float:
+        """Compute total customer MRP amount for this cart line."""
+        return round(self.unit_mrp * self.quantity, 2)
 
     @property
     def actual_total(self) -> float:
-        """Compute total actual (store cost) amount for this cart line."""
-        return round(self.cost_price * self.quantity, 2)
+        """Backward-compatible alias for total customer MRP on this cart line."""
+        return self.mrp_total
 
     @property
     def line_total(self) -> float:
@@ -79,10 +96,10 @@ class CartItem:
 
     @property
     def effective_discount_percent(self) -> float:
-        """Return auto-calculated discount % when actual amount exceeds selling total."""
-        actual = self.actual_total
-        if actual > 0 and actual > self.line_total:
-            return round(((actual - self.line_total) / actual) * 100.0, 1)
+        """Return auto-calculated discount % when MRP exceeds selling total."""
+        mrp_tot = self.mrp_total
+        if mrp_tot > 0 and mrp_tot > self.line_total:
+            return round(((mrp_tot - self.line_total) / mrp_tot) * 100.0, 1)
         return round(self.discount_percent, 1)
 
 
@@ -101,18 +118,29 @@ class InvoiceItem:
     discount_percent: float
     line_total: float
     cost_price: float = 0.0
+    mrp: float = 0.0
+
+    @property
+    def unit_mrp(self) -> float:
+        """Return printed unit MRP (falls back to selling rate if MRP is unset)."""
+        return round(self.mrp if self.mrp > 0 else self.unit_price, 2)
+
+    @property
+    def mrp_total(self) -> float:
+        """Compute total customer MRP amount for this invoice line."""
+        return round(self.unit_mrp * self.quantity, 2)
 
     @property
     def actual_total(self) -> float:
-        """Compute total actual (store cost) amount for this invoice line."""
-        return round(self.cost_price * self.quantity, 2)
+        """Backward-compatible alias for total customer MRP on this invoice line."""
+        return self.mrp_total
 
     @property
     def effective_discount_percent(self) -> float:
-        """Return auto-calculated discount % when actual amount exceeds selling total."""
-        actual = self.actual_total
-        if actual > 0 and actual > self.line_total:
-            return round(((actual - self.line_total) / actual) * 100.0, 1)
+        """Return auto-calculated discount % when MRP exceeds selling total."""
+        mrp_tot = self.mrp_total
+        if mrp_tot > 0 and mrp_tot > self.line_total:
+            return round(((mrp_tot - self.line_total) / mrp_tot) * 100.0, 1)
         return round(self.discount_percent, 1)
 
 
@@ -147,5 +175,5 @@ class Invoice:
 
     @property
     def actual_total(self) -> float:
-        """Return total actual (store cost) amount across all invoice items."""
-        return round(sum(item.actual_total for item in self.items), 2)
+        """Return total customer MRP amount across all invoice items."""
+        return round(sum(item.mrp_total for item in self.items), 2)

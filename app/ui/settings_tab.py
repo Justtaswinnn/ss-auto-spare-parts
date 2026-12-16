@@ -74,6 +74,10 @@ class SettingsTab(QWidget):
         self.footer_edit = QLineEdit()
         self.bill_title_edit = QLineEdit()
         self.bill_title_edit.setPlaceholderText("e.g. TAX INVOICE, CASH MEMO, RETAIL BILL")
+        self.show_bill_title_cb = QCheckBox(
+            "Show bill header title (Tax Invoice) under store name"
+        )
+        self.show_bill_title_cb.toggled.connect(self.bill_title_edit.setEnabled)
         self.terms_edit = QLineEdit()
         self.terms_edit.setPlaceholderText("Optional terms shown at bottom of bill")
         self.paper_size_combo = QComboBox()
@@ -81,7 +85,7 @@ class SettingsTab(QWidget):
             self.paper_size_combo.addItem(fmt.label, key)
         self.printer_combo = QComboBox()
         self.show_actual_cb = QCheckBox(
-            "Show Actual Amount (Cost) alongside Selling Amount on bills"
+            "Show MRP alongside Selling Amount on bills"
         )
 
         store_form.addRow("Store Name:", self.store_name_edit)
@@ -91,6 +95,7 @@ class SettingsTab(QWidget):
         store_form.addRow("Currency Symbol:", self.currency_edit)
         store_form.addRow("Default Tax / GST:", self.tax_spin)
         store_form.addRow("Bill Header Title:", self.bill_title_edit)
+        store_form.addRow(self.show_bill_title_cb)
         store_form.addRow("Default Paper Size:", self.paper_size_combo)
         store_form.addRow("Default Printer:", self.printer_combo)
         store_form.addRow("Bill Terms:", self.terms_edit)
@@ -189,6 +194,9 @@ class SettingsTab(QWidget):
         self.currency_edit.setText(s.get("currency_symbol", "₹"))
         self.tax_spin.setValue(float(s.get("tax_percent", "18.0") or 0.0))
         self.bill_title_edit.setText(s.get("receipt_bill_title", "TAX INVOICE"))
+        show_bill_title = s.get("receipt_show_bill_title", "1") != "0"
+        self.show_bill_title_cb.setChecked(show_bill_title)
+        self.bill_title_edit.setEnabled(show_bill_title)
         self.terms_edit.setText(s.get("receipt_terms", ""))
         self.footer_edit.setText(s.get("receipt_footer", ""))
         self.show_actual_cb.setChecked(s.get("receipt_show_actual_amount", "1") != "0")
@@ -265,6 +273,7 @@ class SettingsTab(QWidget):
             "currency_symbol": self.currency_edit.text().strip() or "₹",
             "tax_percent": f"{self.tax_spin.value():.2f}",
             "receipt_bill_title": self.bill_title_edit.text().strip() or "TAX INVOICE",
+            "receipt_show_bill_title": "1" if self.show_bill_title_cb.isChecked() else "0",
             "receipt_paper_size": str(self.paper_size_combo.currentData() or "A5"),
             "receipt_default_printer": str(self.printer_combo.currentData() or ""),
             "receipt_terms": self.terms_edit.text().strip(),

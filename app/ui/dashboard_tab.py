@@ -161,7 +161,7 @@ class DashboardTab(QWidget):
         profit_sub = (
             f"Since reset at {reset_at[11:]}"
             if reset_at
-            else "Net sales minus item cost"
+            else "Net sales minus purchase cost"
         )
         self.card_profit.set_value(
             f"{currency}{profit_val:,.2f}",

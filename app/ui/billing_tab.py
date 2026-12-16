@@ -81,7 +81,7 @@ class BillingTab(QWidget):
 
         self.cart_table = QTableWidget(0, 7)
         self.cart_table.setHorizontalHeaderLabels(
-            ["Part Name", "Part No / Barcode", "Actual", "Sell Rate", "Qty", "Disc %", "Selling Total"]
+            ["Part Name", "Part No / Barcode", "MRP", "Sell Rate", "Qty", "Disc %", "Selling Total"]
         )
         cart_hdr = self.cart_table.horizontalHeader()
         cart_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -152,13 +152,13 @@ class BillingTab(QWidget):
         totals_grid.setColumnStretch(0, 1)
         totals_grid.setColumnStretch(1, 1)
 
-        lbl_actual = QLabel("Actual Amt (Cost)")
+        lbl_actual = QLabel("MRP (Total)")
         lbl_actual.setStyleSheet("font-size: 12px; font-weight: 600; color: #111827;")
         self.actual_total_lbl = QLabel("0.00")
         self.actual_total_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.actual_total_lbl.setStyleSheet("font-size: 12.5px; font-weight: 700; color: #111827;")
 
-        lbl_auto_disc = QLabel("Auto Disc (vs Actual)")
+        lbl_auto_disc = QLabel("Auto Disc (vs MRP)")
         lbl_auto_disc.setStyleSheet("font-size: 12px; font-weight: 600; color: #4B5563;")
         self.auto_disc_lbl = QLabel("-")
         self.auto_disc_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -335,6 +335,7 @@ class BillingTab(QWidget):
                 item.quantity += 1
                 item.max_available = part.quantity
                 item.cost_price = part.cost_price
+                item.mrp = part.mrp
                 self._refresh_cart_table()
                 return True
 
@@ -348,6 +349,7 @@ class BillingTab(QWidget):
                 quantity=1,
                 max_available=part.quantity,
                 cost_price=part.cost_price,
+                mrp=part.mrp,
             )
         )
         self._refresh_cart_table()
@@ -369,6 +371,7 @@ class BillingTab(QWidget):
                 existing.quantity += 1
                 existing.max_available = part.quantity
                 existing.cost_price = part.cost_price
+                existing.mrp = part.mrp
             else:
                 self.cart.append(
                     CartItem(
@@ -380,6 +383,7 @@ class BillingTab(QWidget):
                         quantity=1,
                         max_available=part.quantity,
                         cost_price=part.cost_price,
+                        mrp=part.mrp,
                     )
                 )
             added_count += 1

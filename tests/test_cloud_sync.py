@@ -300,11 +300,14 @@ def test_main_window_includes_cloud_sync_tab_offscreen(tmp_path: Path) -> None:
             Part(barcode="UI-NEW-1", name="Brake Lever Kit", quantity=4, min_stock=7)
         )
         win._on_inventory_changed()
-        assert win.inventory_tab.table.columnCount() == 12
-        assert win.inventory_tab.table.horizontalHeaderItem(10).text() == "Avail Qty"
-        assert win.inventory_tab.table.horizontalHeaderItem(11).text() == "Min Qty"
-        assert win.inventory_tab.table.item(0, 10).text() == "4"
-        assert win.inventory_tab.table.item(0, 11).text() == "7"
+        assert win.inventory_tab.table.columnCount() == 13
+        assert win.inventory_tab.table.horizontalHeaderItem(8).text() == "Buy Cost"
+        assert win.inventory_tab.table.horizontalHeaderItem(9).text() == "MRP"
+        assert win.inventory_tab.table.horizontalHeaderItem(10).text() == "Sell Price"
+        assert win.inventory_tab.table.horizontalHeaderItem(11).text() == "Avail Qty"
+        assert win.inventory_tab.table.horizontalHeaderItem(12).text() == "Min Qty"
+        assert win.inventory_tab.table.item(0, 11).text() == "4"
+        assert win.inventory_tab.table.item(0, 12).text() == "7"
         assert db.count_new_parts() == 1
         assert "(1)" in win._nav_buttons[1][0].text()
         assert win.inventory_tab.new_badge_btn.isHidden() is False
@@ -489,3 +492,59 @@ def test_checkbox_and_radio_indicators_have_visible_borders_and_assets() -> None
     assert "border: 2px solid" in APP_STYLESHEET
     assert "url(ui:checkbox_check.png)" in APP_STYLESHEET
     assert "url(ui:radio_dot.png)" in APP_STYLESHEET
+
+
+def test_cloud_sync_preserves_mrp_and_migrates_legacy_snapshots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _FakeGistBackend()
+    _install_fake_github(monkeypatch, backend)
+
+    pc1 = DatabaseManager(tmp_path / "sync_mrp_1.db")
+    pc2 = DatabaseManager(tmp_path / "sync_mrp_2.db")
+    pc1.add_part(
+        Part(
+            barcode="SM-1",
+            name="Spark Plug",
+            cost_price=180.0,
+            mrp=350.0,
+            selling_price=290.0,
+            quantity=12,
+        )
+    )
+    out = sync_database_with_gist(pc1, token="ghp_sync_tok", create_if_missing=True)
+    sync_database_with_gist(pc2, token="ghp_sync_tok", gist_id=out.gist_id)
+    synced = pc2.get_part_by_barcode("SM-1")
+    assert synced is not None
+    assert synced.cost_price == pytest.approx(180.0)
+    assert synced.mrp == pytest.approx(350.0)
+    assert synced.selling_price == pytest.approx(290.0)
+
+    # Merging a legacy snapshot without "mrp" where cost_price held MRP must not create negative profit
+    pc3 = DatabaseManager(tmp_path / "sync_mrp_legacy.db")
+    pc3.merge_sync_snapshot(
+        {
+            "schema_version": 1,
+            "parts": [
+                {
+                    "sync_uuid": "legacy-part-1",
+                    "barcode": "LMRP-1",
+                    "name": "Wiper Blade",
+                    "cost_price": 600.0,
+                    "selling_price": 450.0,
+                    "quantity": 4,
+                    "created_at": "2026-12-16 09:00:00",
+                    "updated_at": "2026-12-16 09:00:00",
+                }
+            ],
+            "invoices": [],
+            "stock_movements": [],
+            "profit_resets": [],
+            "tombstones": [],
+        },
+        create_backup=False,
+    )
+    migrated = pc3.get_part_by_barcode("LMRP-1")
+    assert migrated is not None
+    assert migrated.mrp == pytest.approx(600.0)
+    assert migrated.cost_price == pytest.approx(0.0)

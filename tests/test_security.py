@@ -23,6 +23,7 @@ def test_invoice_validation_blocks_price_discount_and_duplicate_stock_abuse(tmp_
             barcode="SEC-10",
             name="Timing Belt",
             cost_price=300.0,
+            mrp=600.0,
             selling_price=500.0,
             quantity=3,
         )
@@ -55,6 +56,11 @@ def test_invoice_validation_blocks_price_discount_and_duplicate_stock_abuse(tmp_
             overall_discount_amount=-50.0,
         )
 
+    with pytest.raises(ValueError, match="cannot exceed MRP"):
+        db.create_invoice(
+            [CartItem(pid, "SEC-10", "", "Timing Belt", unit_price=750.0, quantity=1)]
+        )
+
     # Duplicate lines referencing the same part must aggregate requested stock
     with pytest.raises(ValueError, match="Insufficient stock"):
         db.create_invoice(
@@ -66,12 +72,16 @@ def test_invoice_validation_blocks_price_discount_and_duplicate_stock_abuse(tmp_
     assert db.get_part_by_id(pid).quantity == 3
 
 
-def test_part_validation_rejects_negative_values(tmp_path: Path) -> None:
+def test_part_validation_rejects_negative_and_above_mrp_values(tmp_path: Path) -> None:
     db = DatabaseManager(tmp_path / "sec_parts.db")
     with pytest.raises(ValueError, match="Cost price"):
         db.add_part(Part(name="Bad Cost", cost_price=-1.0, selling_price=10.0, quantity=1))
+    with pytest.raises(ValueError, match="MRP cannot be negative"):
+        db.add_part(Part(name="Bad MRP", cost_price=5.0, mrp=-10.0, selling_price=10.0, quantity=1))
     with pytest.raises(ValueError, match="Selling price"):
         db.add_part(Part(name="Bad Sell", cost_price=10.0, selling_price=-5.0, quantity=1))
+    with pytest.raises(ValueError, match="cannot exceed MRP"):
+        db.add_part(Part(name="Above MRP", cost_price=10.0, mrp=50.0, selling_price=60.0, quantity=1))
     with pytest.raises(ValueError, match="Stock quantity"):
         db.add_part(Part(name="Bad Qty", cost_price=10.0, selling_price=20.0, quantity=-2))
 

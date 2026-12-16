@@ -68,6 +68,7 @@ class DatabaseManager:
                     vehicle_compatibility TEXT DEFAULT '',
                     rack_location TEXT DEFAULT '',
                     cost_price REAL NOT NULL DEFAULT 0.0,
+                    mrp REAL NOT NULL DEFAULT 0.0,
                     selling_price REAL NOT NULL DEFAULT 0.0,
                     quantity INTEGER NOT NULL DEFAULT 0,
                     min_stock INTEGER NOT NULL DEFAULT 2,
@@ -121,6 +122,7 @@ class DatabaseManager:
                     discount_percent REAL NOT NULL DEFAULT 0.0,
                     line_total REAL NOT NULL,
                     cost_price REAL NOT NULL DEFAULT 0.0,
+                    mrp REAL NOT NULL DEFAULT 0.0,
                     FOREIGN KEY (invoice_id) REFERENCES invoices(id) ON DELETE CASCADE,
                     FOREIGN KEY (part_id) REFERENCES parts(id) ON DELETE SET NULL
                 );
@@ -176,6 +178,39 @@ class DatabaseManager:
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(parts)").fetchall()
             }
+            if "mrp" not in part_cols:
+                conn.execute(
+                    "ALTER TABLE parts ADD COLUMN mrp REAL NOT NULL DEFAULT 0.0"
+                )
+                # Legacy DBs stored MRP in cost_price before a separate mrp column existed
+                conn.execute(
+                    """
+                    UPDATE parts
+                    SET mrp = cost_price, cost_price = 0.0
+                    WHERE cost_price > selling_price
+                    """
+                )
+            if "mrp" not in cols:
+                conn.execute(
+                    "ALTER TABLE invoice_items ADD COLUMN mrp REAL NOT NULL DEFAULT 0.0"
+                )
+                conn.execute(
+                    """
+                    UPDATE invoice_items
+                    SET mrp = cost_price, cost_price = 0.0
+                    WHERE quantity > 0 AND cost_price > unit_price
+                    """
+                )
+                conn.execute(
+                    """
+                    UPDATE invoice_items
+                    SET mrp = COALESCE(
+                        (SELECT CASE WHEN mrp > 0 THEN mrp ELSE 0.0 END FROM parts WHERE parts.id = invoice_items.part_id),
+                        0.0
+                    )
+                    WHERE mrp <= 0.0
+                    """
+                )
             if "is_new" not in part_cols:
                 conn.execute(
                     "ALTER TABLE parts ADD COLUMN is_new INTEGER NOT NULL DEFAULT 0"
@@ -285,6 +320,7 @@ class DatabaseManager:
             vehicle_compatibility=row["vehicle_compatibility"] or "",
             rack_location=row["rack_location"] or "",
             cost_price=float(row["cost_price"]),
+            mrp=float(row["mrp"]) if "mrp" in row.keys() else 0.0,
             selling_price=float(row["selling_price"]),
             quantity=int(row["quantity"]),
             min_stock=int(row["min_stock"]),
@@ -383,10 +419,18 @@ class DatabaseManager:
     def _validate_part_fields(part: Part) -> None:
         if not (part.name or "").strip():
             raise ValueError("Part name is required.")
-        for label, val in (("Cost price", part.cost_price), ("Selling price", part.selling_price)):
+        for label, val in (
+            ("Cost price", part.cost_price),
+            ("MRP", part.mrp),
+            ("Selling price", part.selling_price),
+        ):
             fval = float(val)
             if not math.isfinite(fval) or fval < 0.0:
                 raise ValueError(f"{label} cannot be negative.")
+        if float(part.mrp) > 0.0 and float(part.selling_price) > float(part.mrp) + 1e-9:
+            raise ValueError(
+                f"Selling price ({float(part.selling_price):.2f}) cannot exceed MRP ({float(part.mrp):.2f})."
+            )
         if int(part.quantity) < 0:
             raise ValueError("Stock quantity cannot be negative.")
         if int(part.min_stock) < 0:
@@ -403,10 +447,10 @@ class DatabaseManager:
                 """
                 INSERT INTO parts (
                     barcode, part_number, name, category, brand,
-                    vehicle_compatibility, rack_location, cost_price,
+                    vehicle_compatibility, rack_location, cost_price, mrp,
                     selling_price, quantity, min_stock, notes, created_at, updated_at, sync_uuid, is_new
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     barcode_val,
@@ -417,6 +461,7 @@ class DatabaseManager:
                     part.vehicle_compatibility.strip(),
                     part.rack_location.strip(),
                     float(part.cost_price),
+                    float(part.mrp),
                     float(part.selling_price),
                     int(part.quantity),
                     int(part.min_stock),
@@ -457,7 +502,7 @@ class DatabaseManager:
                 """
                 UPDATE parts
                 SET barcode = ?, part_number = ?, name = ?, category = ?, brand = ?,
-                    vehicle_compatibility = ?, rack_location = ?, cost_price = ?,
+                    vehicle_compatibility = ?, rack_location = ?, cost_price = ?, mrp = ?,
                     selling_price = ?, quantity = ?, min_stock = ?, notes = ?, updated_at = ?
                 WHERE id = ?
                 """,
@@ -470,6 +515,7 @@ class DatabaseManager:
                     part.vehicle_compatibility.strip(),
                     part.rack_location.strip(),
                     float(part.cost_price),
+                    float(part.mrp),
                     float(part.selling_price),
                     new_qty,
                     int(part.min_stock),
@@ -760,6 +806,7 @@ class DatabaseManager:
         with self._connect() as conn:
             # Verify stock availability (aggregating duplicate part_ids) and pricing bounds atomically
             part_costs: dict[int, float] = {}
+            part_mrps: dict[int, float] = {}
             requested_by_part: dict[int, int] = {}
             stock_by_part: dict[int, tuple[str, int]] = {}
             for item in cart_items:
@@ -775,15 +822,22 @@ class DatabaseManager:
 
                 if item.part_id not in stock_by_part:
                     row = conn.execute(
-                        "SELECT id, name, quantity, cost_price FROM parts WHERE id = ?",
+                        "SELECT id, name, quantity, cost_price, mrp FROM parts WHERE id = ?",
                         (item.part_id,),
                     ).fetchone()
                     if row is None:
                         raise ValueError(f"Part '{item.name}' no longer exists.")
                     stock_by_part[item.part_id] = (str(row["name"]), int(row["quantity"]))
                     part_costs[item.part_id] = max(0.0, float(row["cost_price"]))
+                    part_mrps[item.part_id] = max(0.0, float(row["mrp"] or 0.0))
 
                 part_name_db, avail = stock_by_part[item.part_id]
+                item_mrp = part_mrps.get(item.part_id, 0.0)
+                net_unit_rate = unit_price * (1.0 - item_disc / 100.0)
+                if item_mrp > 0.0 and net_unit_rate > item_mrp + 1e-6:
+                    raise ValueError(
+                        f"Selling rate for '{part_name_db}' ({net_unit_rate:.2f}) cannot exceed MRP ({item_mrp:.2f})."
+                    )
                 requested_by_part[item.part_id] = requested_by_part.get(item.part_id, 0) + qty
                 if avail < requested_by_part[item.part_id]:
                     raise ValueError(
@@ -828,13 +882,14 @@ class DatabaseManager:
             for item in cart_items:
                 line_total = item.line_total
                 unit_cost = part_costs.get(item.part_id, 0.0)
+                unit_mrp = part_mrps.get(item.part_id, 0.0) or max(0.0, float(item.mrp))
                 item_cursor = conn.execute(
                     """
                     INSERT INTO invoice_items (
                         invoice_id, part_id, barcode, part_number, part_name,
-                        quantity, unit_price, discount_percent, line_total, cost_price
+                        quantity, unit_price, discount_percent, line_total, cost_price, mrp
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         invoice_id,
@@ -847,6 +902,7 @@ class DatabaseManager:
                         item.discount_percent,
                         line_total,
                         unit_cost,
+                        unit_mrp,
                     ),
                 )
                 persisted_items.append(
@@ -862,6 +918,7 @@ class DatabaseManager:
                         discount_percent=item.discount_percent,
                         line_total=line_total,
                         cost_price=unit_cost,
+                        mrp=unit_mrp,
                     )
                 )
                 # Deduct stock and record movement
@@ -964,6 +1021,7 @@ class DatabaseManager:
                 discount_percent=float(ir["discount_percent"]),
                 line_total=float(ir["line_total"]),
                 cost_price=float(ir["cost_price"] or 0.0),
+                mrp=float(ir["mrp"] or 0.0) if "mrp" in ir.keys() else 0.0,
             )
             for ir in item_rows
         ]
@@ -1259,6 +1317,7 @@ class DatabaseManager:
                     "vehicle_compatibility": r["vehicle_compatibility"] or "",
                     "rack_location": r["rack_location"] or "",
                     "cost_price": float(r["cost_price"]),
+                    "mrp": float(r["mrp"] or 0.0) if "mrp" in r.keys() else 0.0,
                     "selling_price": float(r["selling_price"]),
                     "quantity": int(r["quantity"]),
                     "min_stock": int(r["min_stock"]),
@@ -1307,6 +1366,7 @@ class DatabaseManager:
                         "discount_percent": float(ir["discount_percent"]),
                         "line_total": float(ir["line_total"]),
                         "cost_price": float(ir["cost_price"]),
+                        "mrp": float(ir["mrp"] or 0.0) if "mrp" in ir.keys() else 0.0,
                     }
                 )
 
@@ -1532,16 +1592,27 @@ class DatabaseManager:
                 local_match = by_barcode[r_bc]
                 matched_by_barcode = True
 
+            r_cost = float(rp.get("cost_price") or 0.0)
+            r_sell = float(rp.get("selling_price") or 0.0)
+            if "mrp" in rp:
+                r_mrp = float(rp.get("mrp") or 0.0)
+            else:
+                if r_cost > r_sell:
+                    r_mrp = r_cost
+                    r_cost = 0.0
+                else:
+                    r_mrp = 0.0
+
             if local_match is None:
                 conn.execute(
                     """
                     INSERT INTO parts (
                         barcode, part_number, name, category, brand,
-                        vehicle_compatibility, rack_location, cost_price,
+                        vehicle_compatibility, rack_location, cost_price, mrp,
                         selling_price, quantity, min_stock, notes,
                         created_at, updated_at, sync_uuid, is_new
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                     """,
                     (
                         r_bc,
@@ -1551,8 +1622,9 @@ class DatabaseManager:
                         str(rp.get("brand") or "").strip(),
                         str(rp.get("vehicle_compatibility") or "").strip(),
                         str(rp.get("rack_location") or "").strip(),
-                        float(rp.get("cost_price") or 0.0),
-                        float(rp.get("selling_price") or 0.0),
+                        r_cost,
+                        r_mrp,
+                        r_sell,
                         int(rp.get("quantity") or 0),
                         int(rp.get("min_stock") or 2),
                         str(rp.get("notes") or "").strip(),
@@ -1585,7 +1657,7 @@ class DatabaseManager:
                     """
                     UPDATE parts
                     SET barcode = ?, part_number = ?, name = ?, category = ?, brand = ?,
-                        vehicle_compatibility = ?, rack_location = ?, cost_price = ?,
+                        vehicle_compatibility = ?, rack_location = ?, cost_price = ?, mrp = ?,
                         selling_price = ?, quantity = ?, min_stock = ?, notes = ?,
                         updated_at = ?, sync_uuid = ?
                     WHERE id = ?
@@ -1598,8 +1670,9 @@ class DatabaseManager:
                         str(rp.get("brand") or "").strip(),
                         str(rp.get("vehicle_compatibility") or "").strip(),
                         str(rp.get("rack_location") or "").strip(),
-                        float(rp.get("cost_price") or 0.0),
-                        float(rp.get("selling_price") or 0.0),
+                        r_cost,
+                        r_mrp,
+                        r_sell,
                         int(rp.get("quantity") or 0),
                         int(rp.get("min_stock") or 2),
                         str(rp.get("notes") or "").strip(),
@@ -1715,13 +1788,23 @@ class DatabaseManager:
                 raw_puuid = str(item.get("part_sync_uuid") or "")
                 mapped_puuid = uuid_remap.get(raw_puuid, raw_puuid)
                 pid = part_uuid_to_id.get(mapped_puuid)
+                i_unit = float(item.get("unit_price") or 0.0)
+                i_cost = float(item.get("cost_price") or 0.0)
+                if "mrp" in item:
+                    i_mrp = float(item.get("mrp") or 0.0)
+                else:
+                    if i_cost > i_unit:
+                        i_mrp = i_cost
+                        i_cost = 0.0
+                    else:
+                        i_mrp = 0.0
                 conn.execute(
                     """
                     INSERT INTO invoice_items (
                         invoice_id, part_id, barcode, part_number, part_name,
-                        quantity, unit_price, discount_percent, line_total, cost_price
+                        quantity, unit_price, discount_percent, line_total, cost_price, mrp
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         inv_id,
@@ -1730,10 +1813,11 @@ class DatabaseManager:
                         str(item.get("part_number") or ""),
                         str(item.get("part_name") or ""),
                         int(item.get("quantity") or 0),
-                        float(item.get("unit_price") or 0.0),
+                        i_unit,
                         float(item.get("discount_percent") or 0.0),
                         float(item.get("line_total") or 0.0),
-                        float(item.get("cost_price") or 0.0),
+                        i_cost,
+                        i_mrp,
                     ),
                 )
             added += 1

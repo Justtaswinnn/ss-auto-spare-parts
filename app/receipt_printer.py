@@ -127,8 +127,8 @@ class ReceiptOptions:
 
     paper_size: str = "A5"
     bill_title: str = "TAX INVOICE"
+    show_bill_title: bool = True
     show_actual_amount: bool = True
-    show_signatures: bool = True
     show_terms: bool = True
 
     @classmethod
@@ -136,12 +136,13 @@ class ReceiptOptions:
         raw_paper = (settings.get("receipt_paper_size") or "A5").strip().upper()
         paper = raw_paper if raw_paper in PAPER_FORMATS else "A5"
         title = (settings.get("receipt_bill_title") or "TAX INVOICE").strip() or "TAX INVOICE"
+        show_bill_title = str(settings.get("receipt_show_bill_title", "1")).strip() != "0"
         show_actual = str(settings.get("receipt_show_actual_amount", "1")).strip() != "0"
         return cls(
             paper_size=paper,
             bill_title=title,
+            show_bill_title=show_bill_title,
             show_actual_amount=show_actual,
-            show_signatures=(paper != "THERMAL_80"),
             show_terms=True,
         )
 
@@ -198,6 +199,39 @@ def _format_money(amount: float, currency: str = "₹") -> str:
     if val < 0:
         return f"-{currency}{abs(val):,.2f}"
     return f"{currency}{val:,.2f}"
+
+
+def _compute_discount_and_savings(
+    invoice: Invoice,
+    include_mrp: bool = True,
+) -> tuple[float, float, float]:
+    """Return (mrp_discount, mrp_discount_pct, total_saved) in bill currency."""
+    actual_total = invoice.actual_total
+    auto_diff = (
+        round(actual_total - invoice.subtotal, 2)
+        if actual_total > invoice.subtotal
+        else 0.0
+    )
+    auto_disc_pct = (
+        round((auto_diff / actual_total) * 100.0, 1)
+        if (actual_total > 0 and auto_diff > 0)
+        else 0.0
+    )
+    if include_mrp:
+        base_saved = auto_diff
+    else:
+        gross_selling = round(
+            sum(it.unit_price * it.quantity for it in invoice.items),
+            2,
+        )
+        base_saved = (
+            round(gross_selling - invoice.subtotal, 2)
+            if gross_selling > invoice.subtotal
+            else 0.0
+        )
+    bill_disc = max(0.0, float(invoice.discount_amount or 0.0))
+    total_saved = round(base_saved + bill_disc, 2)
+    return auto_diff, auto_disc_pct, total_saved
 
 
 _ONES = (
@@ -388,7 +422,7 @@ def _table_columns(logical_w: float, show_actual: bool) -> list[tuple[str, float
             ("idx", 0.05, "#", Qt.AlignmentFlag.AlignCenter),
             ("name", 0.33, "Part / Item", Qt.AlignmentFlag.AlignLeft),
             ("qty", 0.07, "Qty", Qt.AlignmentFlag.AlignRight),
-            ("actual", 0.16, "Actual Amt", Qt.AlignmentFlag.AlignRight),
+            ("actual", 0.16, "MRP", Qt.AlignmentFlag.AlignRight),
             ("disc", 0.09, "Disc %", Qt.AlignmentFlag.AlignRight),
             ("rate", 0.13, "Sell Rate", Qt.AlignmentFlag.AlignRight),
             ("selling", 0.17, "Selling Amt", Qt.AlignmentFlag.AlignRight),
@@ -507,36 +541,37 @@ def _build_standard_pages(
             )
             pb.advance(c_h + 4.0 * s)
 
-        # Simple black & white Bill Title flanked by crisp horizontal rules
-        fm_badge = QFontMetricsF(f_title_badge)
-        badge_w = min(logical_w * 0.55, fm_badge.horizontalAdvance(bill_title) + 20.0 * s)
-        badge_h = fm_badge.height() + 4.0 * s
-        y_b = pb.y
+        # Simple black & white Bill Title flanked by crisp horizontal rules (optional)
+        if options.show_bill_title and bill_title:
+            fm_badge = QFontMetricsF(f_title_badge)
+            badge_w = min(logical_w * 0.55, fm_badge.horizontalAdvance(bill_title) + 20.0 * s)
+            badge_h = fm_badge.height() + 4.0 * s
+            y_b = pb.y
 
-        def draw_bill_title(p: QPainter, _pg: int, _tot: int, y0: float = y_b) -> None:
-            bx = (logical_w - badge_w) / 2.0
-            mid_y = y0 + badge_h / 2.0
-            p.save()
-            p.setPen(QPen(_BORDER_LIGHT, 0.9))
-            if bx - 8.0 > 0:
-                p.drawLine(QPointF(0.0, mid_y), QPointF(bx - 8.0, mid_y))
-            if bx + badge_w + 8.0 < logical_w:
-                p.drawLine(QPointF(bx + badge_w + 8.0, mid_y), QPointF(logical_w, mid_y))
-            p.setPen(QPen(_INK_DARK, 1.0))
-            p.drawRect(QRectF(bx, y0, badge_w, badge_h))
-            p.restore()
-            _draw_text(
-                p,
-                QRectF(bx, y0, badge_w, badge_h),
-                bill_title,
-                f_title_badge,
-                _INK_DARK,
-                Qt.AlignmentFlag.AlignCenter,
-                wrap=False,
-            )
+            def draw_bill_title(p: QPainter, _pg: int, _tot: int, y0: float = y_b) -> None:
+                bx = (logical_w - badge_w) / 2.0
+                mid_y = y0 + badge_h / 2.0
+                p.save()
+                p.setPen(QPen(_BORDER_LIGHT, 0.9))
+                if bx - 8.0 > 0:
+                    p.drawLine(QPointF(0.0, mid_y), QPointF(bx - 8.0, mid_y))
+                if bx + badge_w + 8.0 < logical_w:
+                    p.drawLine(QPointF(bx + badge_w + 8.0, mid_y), QPointF(logical_w, mid_y))
+                p.setPen(QPen(_INK_DARK, 1.0))
+                p.drawRect(QRectF(bx, y0, badge_w, badge_h))
+                p.restore()
+                _draw_text(
+                    p,
+                    QRectF(bx, y0, badge_w, badge_h),
+                    bill_title,
+                    f_title_badge,
+                    _INK_DARK,
+                    Qt.AlignmentFlag.AlignCenter,
+                    wrap=False,
+                )
 
-        pb.add_op(draw_bill_title)
-        pb.advance(badge_h + 5.5 * s)
+            pb.add_op(draw_bill_title)
+            pb.advance(badge_h + 5.5 * s)
 
         # Header bottom separator
         y_sep = pb.y
@@ -626,7 +661,11 @@ def _build_standard_pages(
     hdr_h = QFontMetricsF(f_tbl_hdr).height() + 9.0 * s
 
     def emit_continuation_banner() -> None:
-        txt = f"{store_name}  •  {bill_title}  •  {invoice.invoice_number} (Continued)"
+        cont_parts = [store_name]
+        if options.show_bill_title and bill_title:
+            cont_parts.append(bill_title)
+        cont_parts.append(f"{invoice.invoice_number} (Continued)")
+        txt = "  •  ".join(cont_parts)
         bh = QFontMetricsF(f_cont_hdr).height() + 6.0 * s
         y0 = pb.y
         pb.add_op(
@@ -699,7 +738,7 @@ def _build_standard_pages(
         desc_h = name_h + (meta_h + 1.5 * s if meta_str else 0.0)
 
         actual_str = _format_money(item.actual_total, currency)
-        actual_sub = f"@ {_format_money(item.cost_price, currency)}"
+        actual_sub = f"@ {_format_money(item.unit_mrp, currency)}"
         actual_h = QFontMetricsF(f_cell).height() + QFontMetricsF(f_item_sub).height() + 1.5 * s
 
         cell_line_h = QFontMetricsF(f_cell_bold).height()
@@ -774,8 +813,9 @@ def _build_standard_pages(
     # Table totals footer row
     total_qty = sum(it.quantity for it in invoice.items)
     actual_total = invoice.actual_total
-    auto_diff = round(actual_total - invoice.subtotal, 2) if actual_total > invoice.subtotal else 0.0
-    auto_disc_pct = round((auto_diff / actual_total) * 100.0, 1) if (actual_total > 0 and auto_diff > 0) else 0.0
+    auto_diff, auto_disc_pct, total_saved = _compute_discount_and_savings(
+        invoice, include_mrp=options.show_actual_amount
+    )
     tot_row_h = QFontMetricsF(f_cell_bold).height() + 9.0 * s
     if pb.needs_break(tot_row_h, bottom_reserve=footer_reserve):
         start_next_page_with_table_header()
@@ -824,8 +864,13 @@ def _build_standard_pages(
     items_line = f"Items: {len(invoice.items)}   |   Total Qty: {total_qty}"
     items_line_h = QFontMetricsF(f_small).height()
     words_lbl_h = QFontMetricsF(f_small).height()
+    saved_box_h = (
+        max(QFontMetricsF(f_tot_val).height(), QFontMetricsF(f_grand).height()) + 8.0 * s
+        if total_saved > 0
+        else 0.0
+    )
     left_content_h = (
-        12.0 * s
+        6.0 * s
         + items_line_h
         + 4.0 * s
         + words_lbl_h
@@ -833,11 +878,12 @@ def _build_standard_pages(
         + words_h
         + (5.0 * s + notes_h if notes_str else 0.0)
         + (5.0 * s + terms_h if terms_msg else 0.0)
+        + (7.0 * s + saved_box_h + 6.0 * s if total_saved > 0 else 7.0 * s)
     )
 
     summary_rows: list[tuple[str, str, bool]] = []
     if options.show_actual_amount:
-        summary_rows.append(("Actual Amount (Total):", _format_money(actual_total, currency), True))
+        summary_rows.append(("MRP (Total):", _format_money(actual_total, currency), True))
         if auto_diff > 0:
             summary_rows.append((f"Discount ({auto_disc_pct:.1f}%):", f"-{_format_money(auto_diff, currency)}", False))
     summary_rows.append(("Selling Subtotal:", _format_money(invoice.subtotal, currency), False))
@@ -857,8 +903,7 @@ def _build_standard_pages(
     right_content_h = 8.0 * s + len(summary_rows) * row_line_h + grand_band_h
     summary_box_h = max(left_content_h, right_content_h)
 
-    sig_block_h = (42.0 * s) if options.show_signatures else 0.0
-    total_tail_h = summary_box_h + sig_block_h + 8.0 * s
+    total_tail_h = summary_box_h + 8.0 * s
 
     if pb.needs_break(total_tail_h, bottom_reserve=footer_reserve):
         pb.new_page()
@@ -888,6 +933,36 @@ def _build_standard_pages(
             ly += notes_h + 5.0 * s
         if terms_msg:
             _draw_text(p, QRectF(lx, ly, lw, terms_h + 2.0), f"Terms: {terms_msg}", f_small, _INK_FAINT)
+
+        if total_saved > 0:
+            sy = y0 + summary_box_h - saved_box_h - 6.0 * s
+            sx = lx
+            sw = lw
+            p.save()
+            p.setBrush(_WHITE)
+            p.setPen(QPen(_INK_DARK, 1.1))
+            p.drawRect(QRectF(sx, sy, sw, saved_box_h))
+            p.restore()
+            sp_x = sx + 7.0 * s
+            sp_w = sw - 14.0 * s
+            _draw_text(
+                p,
+                QRectF(sp_x, sy, sp_w * 0.48, saved_box_h),
+                "You Saved:",
+                f_tot_val,
+                _INK_DARK,
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                wrap=False,
+            )
+            _draw_text(
+                p,
+                QRectF(sp_x + sp_w * 0.48, sy, sp_w * 0.52, saved_box_h),
+                _format_money(total_saved, currency),
+                f_grand,
+                _INK_DARK,
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                wrap=False,
+            )
 
         # Right box: Actual Amount, Selling Subtotal, Discount, GST, Grand Total
         p.save()
@@ -923,26 +998,7 @@ def _build_standard_pages(
         _draw_text(p, QRectF(rx + rw * 0.50, gy, rw * 0.50, grand_band_h), _format_money(invoice.grand_total, currency), f_grand, _INK_DARK, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, wrap=False)
 
     pb.add_op(draw_summary_boxes)
-    pb.advance(summary_box_h + 12.0 * s)
-
-    # Signature block
-    if options.show_signatures:
-        y_sig = pb.y
-        sig_w = logical_w * 0.36
-
-        def draw_sigs(p: QPainter, _pg: int, _tot: int, y0: float = y_sig) -> None:
-            line_y = y0 + 22.0 * s
-            _draw_text(p, QRectF(logical_w - sig_w, y0, sig_w, 14.0 * s), f"For {store_name}", f_small, _INK_DARK, Qt.AlignmentFlag.AlignCenter, wrap=False)
-            p.save()
-            p.setPen(QPen(_BORDER, 1.0))
-            p.drawLine(QPointF(0.0, line_y), QPointF(sig_w, line_y))
-            p.drawLine(QPointF(logical_w - sig_w, line_y), QPointF(logical_w, line_y))
-            p.restore()
-            _draw_text(p, QRectF(0.0, line_y + 2.0 * s, sig_w, 12.0 * s), "Customer's Signature", f_small, _INK_MUTED, Qt.AlignmentFlag.AlignCenter, wrap=False)
-            _draw_text(p, QRectF(logical_w - sig_w, line_y + 2.0 * s, sig_w, 12.0 * s), "Authorized Signatory", f_small, _INK_MUTED, Qt.AlignmentFlag.AlignCenter, wrap=False)
-
-        pb.add_op(draw_sigs)
-        pb.advance(38.0 * s)
+    pb.advance(summary_box_h + 8.0 * s)
 
     # Add page footer (dashed rule + thank-you message + Page X of Y) to every page
     footer_y = logical_h - footer_reserve + 4.0 * s
@@ -1047,17 +1103,18 @@ def _build_thermal_pages(
             pb.add_op(lambda p, _pg, _tot, y0=yl, h0=lh, t=line: _draw_text(p, QRectF(0.0, y0, logical_w, h0 + 1.0), t, f_sub, _INK_MUTED, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop))
             pb.advance(lh + 1.5)
 
-    bh = QFontMetricsF(f_badge).height() + 4.0
-    yb = pb.y
-    pb.add_op(
-        lambda p, _pg, _tot, y0=yb: (
-            p.save(),
-            p.fillRect(QRectF(0.0, y0, logical_w, bh), _BG_HEADER),
-            p.restore(),
-            _draw_text(p, QRectF(0.0, y0, logical_w, bh), bill_title, f_badge, _INK_DARK, Qt.AlignmentFlag.AlignCenter, wrap=False),
+    if options.show_bill_title and bill_title:
+        bh = QFontMetricsF(f_badge).height() + 4.0
+        yb = pb.y
+        pb.add_op(
+            lambda p, _pg, _tot, y0=yb: (
+                p.save(),
+                p.fillRect(QRectF(0.0, y0, logical_w, bh), _BG_HEADER),
+                p.restore(),
+                _draw_text(p, QRectF(0.0, y0, logical_w, bh), bill_title, f_badge, _INK_DARK, Qt.AlignmentFlag.AlignCenter, wrap=False),
+            )
         )
-    )
-    pb.advance(bh + 2.0)
+        pb.advance(bh + 2.0)
     add_dash(2.0, 4.0)
 
     # Meta lines
@@ -1105,7 +1162,7 @@ def _build_thermal_pages(
         if eff_disc > 0:
             left_detail += f" (Disc {eff_disc:.1f}%)"
         if options.show_actual_amount:
-            left_detail += f"\nActual: {_format_money(item.actual_total, currency)} (@{_format_money(item.cost_price, currency)})"
+            left_detail += f"\nMRP: {_format_money(item.actual_total, currency)} (@{_format_money(item.unit_mrp, currency)})"
         _, dh = _measure_text(left_detail, f_sub, logical_w * 0.65)
         item_tot_h = th + (mh + 1.0 if meta_str else 0.0) + dh + 5.0
 
@@ -1143,11 +1200,12 @@ def _build_thermal_pages(
 
     # Totals
     actual_total = invoice.actual_total
-    auto_diff = round(actual_total - invoice.subtotal, 2) if actual_total > invoice.subtotal else 0.0
-    auto_disc_pct = round((auto_diff / actual_total) * 100.0, 1) if (actual_total > 0 and auto_diff > 0) else 0.0
+    auto_diff, auto_disc_pct, total_saved = _compute_discount_and_savings(
+        invoice, include_mrp=options.show_actual_amount
+    )
     tot_lines: list[tuple[str, str, bool]] = []
     if options.show_actual_amount:
-        tot_lines.append(("Actual Amt (Total):", _format_money(actual_total, currency), True))
+        tot_lines.append(("MRP (Total):", _format_money(actual_total, currency), True))
         if auto_diff > 0:
             tot_lines.append((f"Discount ({auto_disc_pct:.1f}%):", f"-{_format_money(auto_diff, currency)}", False))
     tot_lines.append(("Selling Subtotal:", _format_money(invoice.subtotal, currency), False))
@@ -1177,6 +1235,22 @@ def _build_thermal_pages(
         )
     )
     pb.advance(gh + 4.0)
+
+    if total_saved > 0:
+        sv_h = QFontMetricsF(f_bold).height() + 6.0
+        ysv = pb.y
+        pb.add_op(
+            lambda p, _pg, _tot, y0=ysv, h0=sv_h, val=_format_money(total_saved, currency): (
+                p.save(),
+                p.setBrush(_WHITE),
+                p.setPen(QPen(_INK_DARK, 1.0)),
+                p.drawRect(QRectF(0.0, y0, logical_w, h0)),
+                p.restore(),
+                _draw_text(p, QRectF(6.0, y0, logical_w * 0.52, h0), "You Saved:", f_bold, _INK_DARK, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, wrap=False),
+                _draw_text(p, QRectF(logical_w * 0.50, y0, logical_w * 0.50 - 6.0, h0), val, f_bold, _INK_DARK, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, wrap=False),
+            )
+        )
+        pb.advance(sv_h + 4.0)
 
     words = amount_to_words(invoice.grand_total, currency)
     _, wh = _measure_text(words, f_sub, logical_w)
@@ -1383,6 +1457,11 @@ def build_receipt_html(
     footer = html.escape((settings.get("receipt_footer") or "Thank you!").strip())
     terms = html.escape((settings.get("receipt_terms") or "").strip()) if opts.show_terms else ""
     bill_title = html.escape(opts.bill_title or "TAX INVOICE")
+    title_html = (
+        f'<br><span style="font-size:8.5pt; font-weight:700; color:#000000;">{bill_title}</span>'
+        if opts.show_bill_title and bill_title
+        else ""
+    )
 
     rows_html: list[str] = []
     for idx, item in enumerate(invoice.items, start=1):
@@ -1396,7 +1475,7 @@ def build_receipt_html(
         actual_cell = (
             f"<td align='right' style='padding:5px 3px; border:1px solid #cbd5e1; vertical-align:top; white-space:nowrap;'>"
             f"<b>{currency}{item.actual_total:,.2f}</b>"
-            f"<br><span style='color:#64748b;font-size:7pt;'>@ {currency}{item.cost_price:,.2f}</span></td>"
+            f"<br><span style='color:#64748b;font-size:7pt;'>@ {currency}{item.unit_mrp:,.2f}</span></td>"
             if opts.show_actual_amount
             else ""
         )
@@ -1428,15 +1507,25 @@ def build_receipt_html(
     contact_line = " &nbsp;|&nbsp; ".join(contact_parts)
     total_qty = sum(i.quantity for i in invoice.items)
     actual_total = invoice.actual_total
-    auto_diff = round(actual_total - invoice.subtotal, 2) if actual_total > invoice.subtotal else 0.0
-    auto_disc_pct = round((auto_diff / actual_total) * 100.0, 1) if (actual_total > 0 and auto_diff > 0) else 0.0
+    auto_diff, auto_disc_pct, total_saved = _compute_discount_and_savings(
+        invoice, include_mrp=opts.show_actual_amount
+    )
     words = html.escape(amount_to_words(invoice.grand_total, settings.get("currency_symbol") or "₹"))
+    saved_html = (
+        f"<table width='100%' cellspacing='0' cellpadding='4' "
+        f"style='margin-top:8px; border:1px solid #000000; border-collapse:collapse;'>"
+        f"<tr><td style='font-size:8.2pt; font-weight:bold; color:#000000;'>You Saved:</td>"
+        f"<td align='right' style='font-size:8.5pt; font-weight:bold; color:#000000;'>"
+        f"{currency}{total_saved:,.2f}</td></tr></table>"
+        if total_saved > 0
+        else ""
+    )
 
-    actual_th = "<th align='right' style='padding:5px 3px; border:1px solid #000000;'>Actual Amt</th>" if opts.show_actual_amount else ""
+    actual_th = "<th align='right' style='padding:5px 3px; border:1px solid #000000;'>MRP</th>" if opts.show_actual_amount else ""
     actual_foot_td = f"<td align='right' style='padding:5px 3px; border:1px solid #000000;'><b>{currency}{actual_total:,.2f}</b></td>" if opts.show_actual_amount else ""
     disc_foot_td = f"<b>{auto_disc_pct:.1f}%</b>" if (opts.show_actual_amount and auto_disc_pct > 0) else ""
     actual_sum_row = (
-        f"<tr><td style='padding:2px 0; color:#000000;'><b>Actual Amount (Total):</b></td>"
+        f"<tr><td style='padding:2px 0; color:#000000;'><b>MRP (Total):</b></td>"
         f"<td align='right' style='padding:2px 0; color:#000000;'><b>{currency}{actual_total:,.2f}</b></td></tr>"
         + (
             f"<tr><td style='padding:2px 0; color:#333333;'>Discount ({auto_disc_pct:.1f}%):</td>"
@@ -1454,9 +1543,7 @@ def build_receipt_html(
       <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse; margin-bottom:6px;">
         <tr>
           <td align="center" style="padding:4px 0 6px 0; border-bottom:1.5px solid #000000;">
-            <span style="font-size:14pt; font-weight:800; color:#000000;"><u>{store_name}</u></span><br>
-            <span style="color:#333333; font-size:7.5pt;">{contact_line}</span><br>
-            <span style="font-size:8.5pt; font-weight:700; color:#000000;">{bill_title}</span>
+            <span style="font-size:14pt; font-weight:800; color:#000000;"><u>{store_name}</u></span>{f"<br><span style='color:#333333; font-size:7.5pt;'>{contact_line}</span>" if contact_line else ""}{title_html}
           </td>
         </tr>
       </table>
@@ -1510,6 +1597,7 @@ def build_receipt_html(
             <span style="color:#000000;"><b>{words}</b></span>
             {f"<br><b>Notes:</b> {html.escape(invoice.notes)}" if invoice.notes else ""}
             {f"<br><span style='color:#555555;'>Terms: {terms}</span>" if terms else ""}
+            {saved_html}
           </td>
           <td width="2%"></td>
           <td width="46%" valign="top" style="border:1px solid #000000;">
@@ -1533,14 +1621,6 @@ def build_receipt_html(
               </tr>
             </table>
           </td>
-        </tr>
-      </table>
-
-      <table width="100%" style="margin-top:18px; font-size:7.5pt; color:#333333;">
-        <tr>
-          <td width="40%" align="center" style="padding-top:18px; border-top:1px solid #000000;">Customer's Signature</td>
-          <td width="20%"></td>
-          <td width="40%" align="center" style="padding-top:18px; border-top:1px solid #000000;">For {store_name}<br>Authorized Signatory</td>
         </tr>
       </table>
 
@@ -1604,8 +1684,8 @@ def save_receipt_pdf(
         opts = ReceiptOptions(
             paper_size=get_paper_format(paper_size).key,
             bill_title=opts.bill_title,
+            show_bill_title=opts.show_bill_title,
             show_actual_amount=opts.show_actual_amount,
-            show_signatures=(get_paper_format(paper_size).key != "THERMAL_80"),
             show_terms=opts.show_terms,
         )
     writer = QPdfWriter(str(path))
@@ -1634,8 +1714,8 @@ class ReceiptPreviewDialog(QDialog):
     Standalone Print Preview & Printing window for SS AUTO SPARE PARTS.
 
     Renders pages in-memory via QPainter (instantaneous, zero driver freeze), allows
-    selecting Windows printer, paper size (A5 / A4 / 80mm Thermal), bill title,
-    copies, Actual Amount visibility, and offers Direct Print, System Print Dialog,
+    selecting Windows printer, paper size (A5 / A4 / 80mm Thermal), bill title toggle/text,
+    copies, MRP visibility, and offers Direct Print, System Print Dialog,
     Save PDF, and Open PDF.
     """
 
@@ -1735,25 +1815,29 @@ class ReceiptPreviewDialog(QDialog):
         row2 = QHBoxLayout()
         row2.setSpacing(10)
 
+        self.show_title_cb = QCheckBox("Show Tax Invoice / Title")
+        self.show_title_cb.setToolTip(
+            "Show or hide the bill header title (e.g. TAX INVOICE) under the store name"
+        )
+        self.show_title_cb.setChecked(self.options.show_bill_title)
+        self.show_title_cb.toggled.connect(self._on_option_changed)
+        row2.addWidget(self.show_title_cb)
+
         row2.addWidget(QLabel("Title:"))
         self.title_combo = QComboBox()
         self.title_combo.setEditable(True)
         for t in ("TAX INVOICE", "CASH MEMO", "RETAIL BILL", "ESTIMATE"):
             self.title_combo.addItem(t)
         self.title_combo.setCurrentText(self.options.bill_title)
-        self.title_combo.setMinimumWidth(145)
+        self.title_combo.setEnabled(self.options.show_bill_title)
+        self.title_combo.setMinimumWidth(135)
         self.title_combo.currentTextChanged.connect(self._on_option_changed)
         row2.addWidget(self.title_combo)
 
-        self.show_actual_cb = QCheckBox("Show Actual Amount (Cost)")
+        self.show_actual_cb = QCheckBox("Show MRP")
         self.show_actual_cb.setChecked(self.options.show_actual_amount)
         self.show_actual_cb.toggled.connect(self._on_option_changed)
         row2.addWidget(self.show_actual_cb)
-
-        self.show_sig_cb = QCheckBox("Show Signatures")
-        self.show_sig_cb.setChecked(self.options.show_signatures)
-        self.show_sig_cb.toggled.connect(self._on_option_changed)
-        row2.addWidget(self.show_sig_cb)
 
         row2.addStretch()
 
@@ -1833,14 +1917,13 @@ class ReceiptPreviewDialog(QDialog):
         return ReceiptOptions(
             paper_size=paper,
             bill_title=title,
+            show_bill_title=self.show_title_cb.isChecked(),
             show_actual_amount=self.show_actual_cb.isChecked(),
-            show_signatures=self.show_sig_cb.isChecked() and paper != "THERMAL_80",
             show_terms=True,
         )
 
     def _on_option_changed(self) -> None:
-        paper = str(self.paper_combo.currentData() or "A5")
-        self.show_sig_cb.setEnabled(paper != "THERMAL_80")
+        self.title_combo.setEnabled(self.show_title_cb.isChecked())
         self.options = self._current_options()
         self._render_preview()
 
@@ -1918,6 +2001,7 @@ class ReceiptPreviewDialog(QDialog):
         updates = {
             "receipt_paper_size": self.options.paper_size,
             "receipt_bill_title": self.options.bill_title,
+            "receipt_show_bill_title": "1" if self.options.show_bill_title else "0",
             "receipt_show_actual_amount": "1" if self.options.show_actual_amount else "0",
             "receipt_default_printer": str(self.printer_combo.currentData() or ""),
         }

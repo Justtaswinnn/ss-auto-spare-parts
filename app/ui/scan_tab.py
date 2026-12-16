@@ -393,7 +393,7 @@ class ScanTab(QWidget):
             f"Barcode: {part.barcode or '-'}   •   Part No: {part.part_number or '-'}\n"
             f"Brand: {part.brand or '-'}   •   Category: {part.category}\n"
             f"Vehicle: {part.vehicle_compatibility or '-'}   •   Rack/Bin: {part.rack_location or '-'}\n"
-            f"Sell Price: {currency}{part.selling_price:.2f}   •   Cost: {currency}{part.cost_price:.2f}   •   In Stock: {part.quantity} (Min {part.min_stock})"
+            f"MRP: {currency}{part.effective_mrp:.2f}   •   Sell Price: {currency}{part.selling_price:.2f}   •   Buy Cost: {currency}{part.cost_price:.2f}   •   In Stock: {part.quantity} (Min {part.min_stock})"
         )
 
     def _append_log(self, source: str, barcode: str, result: str, stock: str) -> None:

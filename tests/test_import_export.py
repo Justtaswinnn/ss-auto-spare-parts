@@ -22,6 +22,7 @@ def test_csv_and_xlsx_roundtrip(tmp_path: Path) -> None:
             vehicle_compatibility="i20",
             rack_location="B-2",
             cost_price=250.0,
+            mrp=450.0,
             selling_price=400.0,
             quantity=15,
             min_stock=4,
@@ -45,6 +46,9 @@ def test_csv_and_xlsx_roundtrip(tmp_path: Path) -> None:
     assert imported is not None
     assert imported.name == "Air Filter"
     assert imported.rack_location == "B-2"
+    assert imported.cost_price == 250.0
+    assert imported.mrp == 450.0
+    assert imported.selling_price == 400.0
 
 
 def test_receipt_html_and_pdf(tmp_path: Path) -> None:

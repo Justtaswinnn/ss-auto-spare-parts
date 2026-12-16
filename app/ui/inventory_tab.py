@@ -150,7 +150,7 @@ class InventoryTab(QWidget):
         catalog_card.add_header_widget(self.stock_out_btn)
         catalog_card.add_header_widget(self.delete_btn)
 
-        self.table = QTableWidget(0, 12)
+        self.table = QTableWidget(0, 13)
         self.table.setHorizontalHeaderLabels(
             [
                 "",
@@ -161,7 +161,8 @@ class InventoryTab(QWidget):
                 "Brand",
                 "Vehicle Fit",
                 "Rack / Bin",
-                "Cost",
+                "Buy Cost",
+                "MRP",
                 "Sell Price",
                 "Avail Qty",
                 "Min Qty",
@@ -178,9 +179,10 @@ class InventoryTab(QWidget):
         self.table.setColumnWidth(5, 84)
         self.table.setColumnWidth(7, 82)
         self.table.setColumnWidth(8, 76)
-        self.table.setColumnWidth(9, 86)
-        self.table.setColumnWidth(10, 88)
-        self.table.setColumnWidth(11, 78)
+        self.table.setColumnWidth(9, 76)
+        self.table.setColumnWidth(10, 84)
+        self.table.setColumnWidth(11, 82)
+        self.table.setColumnWidth(12, 72)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(36)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -253,6 +255,7 @@ class InventoryTab(QWidget):
                     part.vehicle_compatibility or "-",
                     part.rack_location or "-",
                     f"{currency}{part.cost_price:.2f}",
+                    f"{currency}{part.mrp:.2f}" if part.mrp > 0 else "-",
                     f"{currency}{part.selling_price:.2f}",
                     str(part.quantity),
                     str(part.min_stock),
@@ -260,7 +263,7 @@ class InventoryTab(QWidget):
                 for offset, val in enumerate(row_vals, start=1):
                     item = QTableWidgetItem(val)
                     item.setData(Qt.ItemDataRole.UserRole, part.id)
-                    if offset in (8, 9, 10, 11):
+                    if offset in (8, 9, 10, 11, 12):
                         item.setTextAlignment(
                             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
                         )
@@ -273,10 +276,10 @@ class InventoryTab(QWidget):
                             item.setIcon(self._blue_dot_icon)
                             item.setForeground(new_name_color)
                             item.setFont(bold_font)
-                    if part.is_low_stock and offset == 10:
+                    if part.is_low_stock and offset == 11:
                         item.setForeground(QColor("#DC2626"))
                         item.setFont(bold_font)
-                    elif offset == 11:
+                    elif offset == 12:
                         item.setForeground(QColor("#6B7280"))
                     self.table.setItem(r, offset, item)
         finally:

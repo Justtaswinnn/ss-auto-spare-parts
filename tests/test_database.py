@@ -365,3 +365,132 @@ def test_legacy_database_upgrade_preserves_parts_and_backfills_github_url(
     assert part.quantity == 14
     assert part.cost_price == 120.0
     assert upgraded.get_setting("update_manifest_url") == DEFAULT_SETTINGS["update_manifest_url"]
+
+
+def test_mrp_profit_calculation_and_legacy_negative_cost_migration(tmp_path: Path) -> None:
+    import sqlite3
+    from datetime import datetime
+
+    # 1. Fresh DB: Buy Cost=500, MRP=1000, Sell=850 -> positive profit +350 (never negative)
+    db = DatabaseManager(tmp_path / "mrp_profit.db")
+    pid = db.add_part(
+        Part(
+            barcode="MRP-1",
+            name="Shock Absorber",
+            cost_price=500.0,
+            mrp=1000.0,
+            selling_price=850.0,
+            quantity=5,
+        )
+    )
+    inv = db.create_invoice(
+        [
+            CartItem(
+                part_id=pid,
+                barcode="MRP-1",
+                part_number="",
+                name="Shock Absorber",
+                unit_price=850.0,
+                quantity=2,
+                max_available=5,
+                cost_price=500.0,
+                mrp=1000.0,
+            )
+        ],
+        tax_percent=18.0,
+    )
+    assert inv.actual_total == pytest.approx(2000.0)
+    assert inv.items[0].effective_discount_percent == pytest.approx(15.0)
+    assert db.get_dashboard_summary()["today_profit"] == pytest.approx(700.0)
+
+    # Selling price above MRP must be blocked on both Part CRUD and checkout
+    with pytest.raises(ValueError, match="cannot exceed MRP"):
+        db.add_part(Part(name="Overpriced", cost_price=400.0, mrp=900.0, selling_price=950.0, quantity=2))
+    with pytest.raises(ValueError, match="cannot exceed MRP"):
+        db.create_invoice(
+            [CartItem(pid, "MRP-1", "", "Shock Absorber", unit_price=1100.0, quantity=1)]
+        )
+
+    # 2. Pre-MRP DB migration: legacy rows where MRP was entered into cost_price (> selling_price)
+    legacy_path = tmp_path / "legacy_mrp.db"
+    today_ts = datetime.now().strftime("%Y-%m-%d 10:00:00")
+    conn = sqlite3.connect(legacy_path)
+    conn.executescript(
+        f"""
+        CREATE TABLE parts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            barcode TEXT UNIQUE,
+            part_number TEXT DEFAULT '',
+            name TEXT NOT NULL,
+            category TEXT DEFAULT 'General',
+            brand TEXT DEFAULT '',
+            vehicle_compatibility TEXT DEFAULT '',
+            rack_location TEXT DEFAULT '',
+            cost_price REAL NOT NULL DEFAULT 0.0,
+            selling_price REAL NOT NULL DEFAULT 0.0,
+            quantity INTEGER NOT NULL DEFAULT 0,
+            min_stock INTEGER NOT NULL DEFAULT 2,
+            notes TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE stock_movements (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            part_id INTEGER NOT NULL,
+            movement_type TEXT NOT NULL,
+            quantity_change INTEGER NOT NULL,
+            quantity_after INTEGER NOT NULL,
+            reference TEXT DEFAULT '',
+            note TEXT DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE invoices (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            invoice_number TEXT NOT NULL UNIQUE,
+            customer_name TEXT DEFAULT 'Walk-in Customer',
+            customer_phone TEXT DEFAULT '',
+            vehicle_info TEXT DEFAULT '',
+            subtotal REAL NOT NULL DEFAULT 0.0,
+            discount_amount REAL NOT NULL DEFAULT 0.0,
+            tax_percent REAL NOT NULL DEFAULT 0.0,
+            tax_amount REAL NOT NULL DEFAULT 0.0,
+            grand_total REAL NOT NULL DEFAULT 0.0,
+            payment_method TEXT DEFAULT 'Cash',
+            notes TEXT DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE invoice_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            invoice_id INTEGER NOT NULL,
+            part_id INTEGER,
+            barcode TEXT DEFAULT '',
+            part_number TEXT DEFAULT '',
+            part_name TEXT NOT NULL,
+            quantity INTEGER NOT NULL,
+            unit_price REAL NOT NULL,
+            discount_percent REAL NOT NULL DEFAULT 0.0,
+            line_total REAL NOT NULL,
+            cost_price REAL NOT NULL DEFAULT 0.0
+        );
+        CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO parts (barcode, name, cost_price, selling_price, quantity, created_at, updated_at)
+        VALUES ('LEG-MRP', 'Clutch Kit', 1000.0, 850.0, 5, '{today_ts}', '{today_ts}');
+        INSERT INTO invoices (invoice_number, subtotal, grand_total, created_at)
+        VALUES ('INV-LEG-1', 850.0, 850.0, '{today_ts}');
+        INSERT INTO invoice_items (invoice_id, part_id, barcode, part_name, quantity, unit_price, discount_percent, line_total, cost_price)
+        VALUES (1, 1, 'LEG-MRP', 'Clutch Kit', 1, 850.0, 0.0, 850.0, 1000.0);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    migrated = DatabaseManager(legacy_path)
+    migrated_part = migrated.get_part_by_barcode("LEG-MRP")
+    assert migrated_part is not None
+    assert migrated_part.mrp == pytest.approx(1000.0)
+    assert migrated_part.cost_price == pytest.approx(0.0)
+    # Historical invoice keeps MRP=1000 while eliminating false minus profit (-150)
+    migrated_inv = migrated.get_invoice_with_items(1)
+    assert migrated_inv is not None
+    assert migrated_inv.actual_total == pytest.approx(1000.0)
+    assert migrated.get_dashboard_summary()["today_profit"] >= 0.0

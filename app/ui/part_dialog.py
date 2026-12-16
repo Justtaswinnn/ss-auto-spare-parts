@@ -45,7 +45,7 @@ class PartDialog(QDialog):
         self.saved_part_id: int | None = part.id if part else None
 
         self.setWindowTitle("Edit Spare Part" if part else "Add New Spare Part")
-        self.setMinimumWidth(540)
+        self.setMinimumWidth(620)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
@@ -105,14 +105,34 @@ class PartDialog(QDialog):
         self.cost_spin = QDoubleSpinBox()
         self.cost_spin.setRange(0.0, 9_999_999.0)
         self.cost_spin.setDecimals(2)
-        self.cost_spin.setPrefix("Cost: ")
+        self.cost_spin.setPrefix("Buy Cost: ")
+        self.cost_spin.setToolTip(
+            "Purchase price you pay supplier (used for Profit & Stock Value; hidden from bills)"
+        )
+        self.mrp_spin = QDoubleSpinBox()
+        self.mrp_spin.setRange(0.0, 9_999_999.0)
+        self.mrp_spin.setDecimals(2)
+        self.mrp_spin.setPrefix("MRP: ")
+        self.mrp_spin.setToolTip(
+            "Printed MRP on the box (shown on customer bills; Selling price cannot exceed MRP)"
+        )
         self.sell_spin = QDoubleSpinBox()
         self.sell_spin.setRange(0.0, 9_999_999.0)
         self.sell_spin.setDecimals(2)
         self.sell_spin.setPrefix("Sell: ")
+        self.sell_spin.setToolTip(
+            "Customer selling rate (above Buy Cost for profit, up to MRP)"
+        )
+        for spin in (self.cost_spin, self.mrp_spin, self.sell_spin):
+            spin.valueChanged.connect(self._update_pricing_hint)
         price_row.addWidget(self.cost_spin)
+        price_row.addWidget(self.mrp_spin)
         price_row.addWidget(self.sell_spin)
         form.addRow("Pricing:", price_row)
+
+        self.pricing_hint_lbl = QLabel("")
+        self.pricing_hint_lbl.setStyleSheet("font-size: 11.5px; color: #4B5563;")
+        form.addRow("", self.pricing_hint_lbl)
 
         stock_row = QHBoxLayout()
         self.qty_spin = QSpinBox()
@@ -145,8 +165,10 @@ class PartDialog(QDialog):
         elif prefill_barcode:
             self.barcode_edit.setText(normalize_scanned_barcode(prefill_barcode))
             self.name_edit.setFocus()
+            self._update_pricing_hint()
         else:
             self._update_barcode_preview("")
+            self._update_pricing_hint()
 
     def _populate(self, part: Part) -> None:
         self.barcode_edit.setText(part.barcode)
@@ -157,11 +179,36 @@ class PartDialog(QDialog):
         self.vehicle_edit.setText(part.vehicle_compatibility)
         self.rack_edit.setText(part.rack_location)
         self.cost_spin.setValue(part.cost_price)
+        self.mrp_spin.setValue(part.mrp)
         self.sell_spin.setValue(part.selling_price)
         self.qty_spin.setValue(part.quantity)
         self.min_stock_spin.setValue(part.min_stock)
         self.notes_edit.setPlainText(part.notes)
         self._update_barcode_preview(part.barcode)
+        self._update_pricing_hint()
+
+    def _update_pricing_hint(self) -> None:
+        currency = self.db.get_setting("currency_symbol", "₹")
+        cost = self.cost_spin.value()
+        mrp = self.mrp_spin.value()
+        sell = self.sell_spin.value()
+        if mrp > 0.0 and sell > mrp:
+            self.pricing_hint_lbl.setText(
+                f"Sell price ({currency}{sell:,.2f}) cannot exceed MRP ({currency}{mrp:,.2f})."
+            )
+            self.pricing_hint_lbl.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #DC2626;")
+            return
+        profit = sell - cost
+        parts_txt = [f"Profit/unit: {currency}{profit:,.2f}"]
+        if mrp > 0.0 and sell < mrp:
+            disc_pct = ((mrp - sell) / mrp) * 100.0
+            parts_txt.append(f"Customer Discount off MRP: {disc_pct:.1f}%")
+        if profit < 0.0:
+            parts_txt.append("Sell is below Buy Cost (negative profit!)")
+            self.pricing_hint_lbl.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #DC2626;")
+        else:
+            self.pricing_hint_lbl.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #059669;")
+        self.pricing_hint_lbl.setText("   •   ".join(parts_txt))
 
     def _generate_barcode(self) -> None:
         self.barcode_edit.setText(self.db.generate_unique_barcode())
@@ -191,6 +238,18 @@ class PartDialog(QDialog):
             self.name_edit.setFocus()
             return
 
+        cost = self.cost_spin.value()
+        mrp = self.mrp_spin.value()
+        sell = self.sell_spin.value()
+        if mrp > 0.0 and sell > mrp:
+            QMessageBox.warning(
+                self,
+                "Invalid Selling Price",
+                f"Selling price ({sell:.2f}) cannot exceed MRP ({mrp:.2f}).",
+            )
+            self.sell_spin.setFocus()
+            return
+
         part = Part(
             id=self.part.id if self.part else None,
             barcode=normalize_scanned_barcode(self.barcode_edit.text()),
@@ -200,8 +259,9 @@ class PartDialog(QDialog):
             brand=self.brand_edit.text().strip(),
             vehicle_compatibility=self.vehicle_edit.text().strip(),
             rack_location=self.rack_edit.text().strip(),
-            cost_price=self.cost_spin.value(),
-            selling_price=self.sell_spin.value(),
+            cost_price=cost,
+            mrp=mrp,
+            selling_price=sell,
             quantity=self.qty_spin.value(),
             min_stock=self.min_stock_spin.value(),
             notes=self.notes_edit.toPlainText().strip(),
