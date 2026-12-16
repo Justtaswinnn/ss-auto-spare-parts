@@ -864,11 +864,6 @@ def _build_standard_pages(
     items_line = f"Items: {len(invoice.items)}   |   Total Qty: {total_qty}"
     items_line_h = QFontMetricsF(f_small).height()
     words_lbl_h = QFontMetricsF(f_small).height()
-    saved_box_h = (
-        max(QFontMetricsF(f_tot_val).height(), QFontMetricsF(f_grand).height()) + 8.0 * s
-        if total_saved > 0
-        else 0.0
-    )
     left_content_h = (
         6.0 * s
         + items_line_h
@@ -878,25 +873,34 @@ def _build_standard_pages(
         + words_h
         + (5.0 * s + notes_h if notes_str else 0.0)
         + (5.0 * s + terms_h if terms_msg else 0.0)
-        + (7.0 * s + saved_box_h + 6.0 * s if total_saved > 0 else 7.0 * s)
+        + 7.0 * s
     )
 
-    summary_rows: list[tuple[str, str, bool]] = []
+    summary_rows: list[tuple[str, str, str]] = []
+    saved_inserted = False
     if options.show_actual_amount:
-        summary_rows.append(("MRP (Total):", _format_money(actual_total, currency), True))
+        summary_rows.append(("MRP (Total):", _format_money(actual_total, currency), "mrp"))
         if auto_diff > 0:
-            summary_rows.append((f"Discount ({auto_disc_pct:.1f}%):", f"-{_format_money(auto_diff, currency)}", False))
-    summary_rows.append(("Selling Subtotal:", _format_money(invoice.subtotal, currency), False))
+            summary_rows.append((f"Discount ({auto_disc_pct:.1f}%):", f"-{_format_money(auto_diff, currency)}", "normal"))
+            if total_saved > 0 and invoice.discount_amount <= 0:
+                summary_rows.append(("You Saved:", _format_money(total_saved, currency), "saved"))
+                saved_inserted = True
+    summary_rows.append(("Selling Subtotal:", _format_money(invoice.subtotal, currency), "normal"))
     if invoice.discount_amount > 0:
-        summary_rows.append(("Bill Discount:", f"-{_format_money(invoice.discount_amount, currency)}", False))
+        summary_rows.append(("Bill Discount:", f"-{_format_money(invoice.discount_amount, currency)}", "normal"))
+        if total_saved > 0 and not saved_inserted:
+            summary_rows.append(("You Saved:", _format_money(total_saved, currency), "saved"))
+            saved_inserted = True
+    if total_saved > 0 and not saved_inserted:
+        summary_rows.append(("You Saved:", _format_money(total_saved, currency), "saved"))
     taxable_val = max(0.0, round(invoice.subtotal - invoice.discount_amount, 2))
     if invoice.tax_percent > 0 or invoice.tax_amount > 0:
-        summary_rows.append(("Taxable Value:", _format_money(taxable_val, currency), False))
-        summary_rows.append((f"GST / Tax ({invoice.tax_percent:.1f}%):", _format_money(invoice.tax_amount, currency), False))
+        summary_rows.append(("Taxable Value:", _format_money(taxable_val, currency), "normal"))
+        summary_rows.append((f"GST / Tax ({invoice.tax_percent:.1f}%):", _format_money(invoice.tax_amount, currency), "normal"))
         if invoice.tax_amount > 0:
             half_pct = invoice.tax_percent / 2.0
             half_amt = invoice.tax_amount / 2.0
-            summary_rows.append((f"  CGST {half_pct:.1f}% + SGST {half_pct:.1f}%:", f"{_format_money(half_amt, currency)} + {_format_money(half_amt, currency)}", False))
+            summary_rows.append((f"  CGST {half_pct:.1f}% + SGST {half_pct:.1f}%:", f"{_format_money(half_amt, currency)} + {_format_money(half_amt, currency)}", "sub_gst"))
 
     row_line_h = QFontMetricsF(f_tot_val).height() + 5.0 * s
     grand_band_h = QFontMetricsF(f_grand).height() + 10.0 * s
@@ -934,37 +938,7 @@ def _build_standard_pages(
         if terms_msg:
             _draw_text(p, QRectF(lx, ly, lw, terms_h + 2.0), f"Terms: {terms_msg}", f_small, _INK_FAINT)
 
-        if total_saved > 0:
-            sy = y0 + summary_box_h - saved_box_h - 6.0 * s
-            sx = lx
-            sw = lw
-            p.save()
-            p.setBrush(_WHITE)
-            p.setPen(QPen(_INK_DARK, 1.1))
-            p.drawRect(QRectF(sx, sy, sw, saved_box_h))
-            p.restore()
-            sp_x = sx + 7.0 * s
-            sp_w = sw - 14.0 * s
-            _draw_text(
-                p,
-                QRectF(sp_x, sy, sp_w * 0.48, saved_box_h),
-                "You Saved:",
-                f_tot_val,
-                _INK_DARK,
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                wrap=False,
-            )
-            _draw_text(
-                p,
-                QRectF(sp_x + sp_w * 0.48, sy, sp_w * 0.52, saved_box_h),
-                _format_money(total_saved, currency),
-                f_grand,
-                _INK_DARK,
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                wrap=False,
-            )
-
-        # Right box: Actual Amount, Selling Subtotal, Discount, GST, Grand Total
+        # Right box: MRP, Discount, Selling Subtotal, You Saved, GST, Grand Total
         p.save()
         p.setBrush(_WHITE)
         p.setPen(QPen(_BORDER, 1.0))
@@ -974,16 +948,25 @@ def _build_standard_pages(
         ry = y0 + 2.0 * s
         rx = right_x + 8.0 * s
         rw = right_w - 16.0 * s
-        for idx_r, (lbl, val, highlight_actual) in enumerate(summary_rows):
-            is_sub_gst = lbl.startswith("  CGST")
-            if highlight_actual:
+        for idx_r, (lbl, val, row_style) in enumerate(summary_rows):
+            is_sub_gst = row_style == "sub_gst"
+            is_mrp = row_style == "mrp"
+            is_saved = row_style == "saved"
+            if is_mrp:
                 p.save()
                 p.setPen(QPen(_BORDER_LIGHT, 0.8))
                 p.drawLine(QPointF(right_x, ry + row_line_h), QPointF(right_x + right_w, ry + row_line_h))
                 p.restore()
-            font_l = f_small if is_sub_gst else (f_tot_val if highlight_actual else f_tot_lbl)
-            font_v = f_small if is_sub_gst else (f_tot_val if highlight_actual else f_tot_lbl)
-            col_l = _INK_FAINT if is_sub_gst else (_INK_DARK if highlight_actual else _INK_MUTED)
+            elif is_saved:
+                p.save()
+                p.setPen(QPen(_INK_DARK, 0.9))
+                if idx_r > 0:
+                    p.drawLine(QPointF(right_x, ry), QPointF(right_x + right_w, ry))
+                p.drawLine(QPointF(right_x, ry + row_line_h), QPointF(right_x + right_w, ry + row_line_h))
+                p.restore()
+            font_l = f_small if is_sub_gst else (f_tot_val if (is_mrp or is_saved) else f_tot_lbl)
+            font_v = f_small if is_sub_gst else (f_tot_val if (is_mrp or is_saved) else f_tot_lbl)
+            col_l = _INK_FAINT if is_sub_gst else (_INK_DARK if (is_mrp or is_saved) else _INK_MUTED)
             col_v = _INK_FAINT if is_sub_gst else _INK_DARK
             _draw_text(p, QRectF(rx, ry, rw * 0.56, row_line_h), lbl, font_l, col_l, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, wrap=False)
             _draw_text(p, QRectF(rx + rw * 0.56, ry, rw * 0.44, row_line_h), val, font_v, col_v, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, wrap=False)
@@ -1511,15 +1494,16 @@ def build_receipt_html(
         invoice, include_mrp=opts.show_actual_amount
     )
     words = html.escape(amount_to_words(invoice.grand_total, settings.get("currency_symbol") or "₹"))
-    saved_html = (
-        f"<table width='100%' cellspacing='0' cellpadding='4' "
-        f"style='margin-top:8px; border:1px solid #000000; border-collapse:collapse;'>"
-        f"<tr><td style='font-size:8.2pt; font-weight:bold; color:#000000;'>You Saved:</td>"
-        f"<td align='right' style='font-size:8.5pt; font-weight:bold; color:#000000;'>"
-        f"{currency}{total_saved:,.2f}</td></tr></table>"
+    saved_sum_row = (
+        f"<tr><td style='padding:3px 0; border-top:1px solid #000000; border-bottom:1px solid #000000; "
+        f"font-weight:bold; color:#000000;'>You Saved:</td>"
+        f"<td align='right' style='padding:3px 0; border-top:1px solid #000000; border-bottom:1px solid #000000; "
+        f"font-weight:bold; color:#000000;'>{currency}{total_saved:,.2f}</td></tr>"
         if total_saved > 0
         else ""
     )
+    saved_after_mrp = saved_sum_row if (opts.show_actual_amount and auto_diff > 0 and invoice.discount_amount <= 0) else ""
+    saved_after_bill_disc = saved_sum_row if (total_saved > 0 and not saved_after_mrp) else ""
 
     actual_th = "<th align='right' style='padding:5px 3px; border:1px solid #000000;'>MRP</th>" if opts.show_actual_amount else ""
     actual_foot_td = f"<td align='right' style='padding:5px 3px; border:1px solid #000000;'><b>{currency}{actual_total:,.2f}</b></td>" if opts.show_actual_amount else ""
@@ -1533,6 +1517,7 @@ def build_receipt_html(
             if auto_diff > 0
             else ""
         )
+        + saved_after_mrp
         if opts.show_actual_amount
         else ""
     )
@@ -1597,7 +1582,6 @@ def build_receipt_html(
             <span style="color:#000000;"><b>{words}</b></span>
             {f"<br><b>Notes:</b> {html.escape(invoice.notes)}" if invoice.notes else ""}
             {f"<br><span style='color:#555555;'>Terms: {terms}</span>" if terms else ""}
-            {saved_html}
           </td>
           <td width="2%"></td>
           <td width="46%" valign="top" style="border:1px solid #000000;">
@@ -1611,6 +1595,7 @@ def build_receipt_html(
                 <td style="color:#333333;">Bill Discount:</td>
                 <td align="right">-{currency}{invoice.discount_amount:,.2f}</td>
               </tr>
+              {saved_after_bill_disc}
               <tr>
                 <td style="color:#333333;">Tax ({invoice.tax_percent:.1f}%):</td>
                 <td align="right">{currency}{invoice.tax_amount:,.2f}</td>

@@ -256,14 +256,20 @@ def test_receipt_preview_dialog_and_billing_tab_actual_amount_offscreen(
         assert billing.cart_table.item(0, 6).text() == "₹500.00"
         assert billing.actual_total_lbl.text() == "₹600.00"
         assert billing.subtotal_lbl.text() == "₹500.00"
+        assert billing.you_saved_lbl.text() == "₹100.00"
 
-        # Increasing qty updates both MRP and Selling Total live
+        # Increasing qty and discount updates MRP, Selling Total, and You Saved live
         assert billing.cart_table.horizontalHeaderItem(2).text() == "MRP"
         billing._on_qty_changed(0, 3)
         assert billing.cart_table.item(0, 2).text() == "₹1800.00 (16.7%)"
         assert billing.cart_table.item(0, 6).text() == "₹1500.00"
         assert billing.actual_total_lbl.text() == "₹1,800.00"
         assert billing.subtotal_lbl.text() == "₹1,500.00"
+        assert billing.you_saved_lbl.text() == "₹300.00"
+        billing.discount_spin.setValue(50.0)
+        assert billing.you_saved_lbl.text() == "₹350.00"
+        billing.discount_spin.setValue(0.0)
+        assert billing.you_saved_lbl.text() == "₹300.00"
 
         inv = db.create_invoice(
             billing.cart,

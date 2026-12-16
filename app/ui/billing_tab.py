@@ -181,6 +181,12 @@ class BillingTab(QWidget):
         self.discount_spin.setStyleSheet("font-size: 12.5px;")
         self.discount_spin.valueChanged.connect(self._update_totals)
 
+        lbl_you_saved = QLabel("You Saved")
+        lbl_you_saved.setStyleSheet("font-size: 12px; font-weight: 700; color: #047857;")
+        self.you_saved_lbl = QLabel("0.00")
+        self.you_saved_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.you_saved_lbl.setStyleSheet("font-size: 12.5px; font-weight: 700; color: #047857;")
+
         lbl_tax = QLabel("Tax / GST")
         lbl_tax.setStyleSheet("font-size: 12.5px; font-weight: 600; color: #4B5563;")
         self.tax_spin = QDoubleSpinBox()
@@ -213,11 +219,13 @@ class BillingTab(QWidget):
         totals_grid.addWidget(self.subtotal_lbl, 2, 1)
         totals_grid.addWidget(lbl_disc, 3, 0)
         totals_grid.addWidget(self.discount_spin, 3, 1, Qt.AlignmentFlag.AlignRight)
-        totals_grid.addWidget(lbl_tax, 4, 0)
-        totals_grid.addWidget(self.tax_spin, 4, 1, Qt.AlignmentFlag.AlignRight)
-        totals_grid.addWidget(divider, 5, 0, 1, 2)
-        totals_grid.addWidget(lbl_grand, 6, 0)
-        totals_grid.addWidget(self.grand_total_lbl, 6, 1)
+        totals_grid.addWidget(lbl_you_saved, 4, 0)
+        totals_grid.addWidget(self.you_saved_lbl, 4, 1)
+        totals_grid.addWidget(lbl_tax, 5, 0)
+        totals_grid.addWidget(self.tax_spin, 5, 1, Qt.AlignmentFlag.AlignRight)
+        totals_grid.addWidget(divider, 6, 0, 1, 2)
+        totals_grid.addWidget(lbl_grand, 7, 0)
+        totals_grid.addWidget(self.grand_total_lbl, 7, 1)
         totals_card.body_layout.addLayout(totals_grid)
         totals_card.body_layout.addStretch()
 
@@ -474,13 +482,16 @@ class BillingTab(QWidget):
             pct = round((diff / actual_tot) * 100.0, 1)
             self.auto_disc_lbl.setText(f"-{currency}{diff:,.2f} ({pct:.1f}%)")
         else:
+            diff = 0.0
             self.auto_disc_lbl.setText("-")
         discount = min(self.discount_spin.value(), subtotal)
+        total_saved = round(diff + discount, 2)
         taxable = max(0.0, subtotal - discount)
         tax_amt = round(taxable * (self.tax_spin.value() / 100.0), 2)
         grand = round(taxable + tax_amt, 2)
         self.actual_total_lbl.setText(f"{currency}{actual_tot:,.2f}")
         self.subtotal_lbl.setText(f"{currency}{subtotal:,.2f}")
+        self.you_saved_lbl.setText(f"{currency}{total_saved:,.2f}")
         self.grand_total_lbl.setText(f"{currency}{grand:,.2f}")
 
     def _remove_selected_cart_item(self) -> None:
