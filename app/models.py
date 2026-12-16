@@ -63,6 +63,12 @@ class CartItem:
     quantity: int = 1
     max_available: int = 0
     discount_percent: float = 0.0
+    cost_price: float = 0.0
+
+    @property
+    def actual_total(self) -> float:
+        """Compute total actual (store cost) amount for this cart line."""
+        return round(self.cost_price * self.quantity, 2)
 
     @property
     def line_total(self) -> float:
@@ -70,6 +76,14 @@ class CartItem:
         gross = self.unit_price * self.quantity
         discount = gross * (self.discount_percent / 100.0)
         return round(gross - discount, 2)
+
+    @property
+    def effective_discount_percent(self) -> float:
+        """Return auto-calculated discount % when actual amount exceeds selling total."""
+        actual = self.actual_total
+        if actual > 0 and actual > self.line_total:
+            return round(((actual - self.line_total) / actual) * 100.0, 1)
+        return round(self.discount_percent, 1)
 
 
 @dataclass
@@ -87,6 +101,19 @@ class InvoiceItem:
     discount_percent: float
     line_total: float
     cost_price: float = 0.0
+
+    @property
+    def actual_total(self) -> float:
+        """Compute total actual (store cost) amount for this invoice line."""
+        return round(self.cost_price * self.quantity, 2)
+
+    @property
+    def effective_discount_percent(self) -> float:
+        """Return auto-calculated discount % when actual amount exceeds selling total."""
+        actual = self.actual_total
+        if actual > 0 and actual > self.line_total:
+            return round(((actual - self.line_total) / actual) * 100.0, 1)
+        return round(self.discount_percent, 1)
 
 
 @dataclass
@@ -117,3 +144,8 @@ class Invoice:
     notes: str = ""
     created_at: str = ""
     items: list[InvoiceItem] = field(default_factory=list)
+
+    @property
+    def actual_total(self) -> float:
+        """Return total actual (store cost) amount across all invoice items."""
+        return round(sum(item.actual_total for item in self.items), 2)

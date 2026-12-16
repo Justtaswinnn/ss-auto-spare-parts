@@ -28,7 +28,7 @@ from app.config import EXPORTS_DIR
 from app.database import DatabaseManager
 from app.import_export import export_invoices_xlsx
 from app.models import CartItem, Invoice, Part
-from app.receipt_printer import save_receipt_pdf, show_receipt_preview
+from app.receipt_printer import safe_filename_part, save_receipt_pdf, show_receipt_preview
 from app.ui.widgets import ConfirmDangerDialog, SectionCard
 
 
@@ -36,6 +36,7 @@ class BillingTab(QWidget):
     """Scan items to build a customer bill, finalize sale, and manage receipts."""
 
     inventory_changed = Signal()
+    print_preferences_saved = Signal()
 
     def __init__(self, db: DatabaseManager, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -78,9 +79,9 @@ class BillingTab(QWidget):
         scan_row.addWidget(add_btn)
         bill_card.body_layout.addLayout(scan_row)
 
-        self.cart_table = QTableWidget(0, 6)
+        self.cart_table = QTableWidget(0, 7)
         self.cart_table.setHorizontalHeaderLabels(
-            ["Part Name", "Part No / Barcode", "Rate", "Qty", "Disc %", "Total"]
+            ["Part Name", "Part No / Barcode", "Actual", "Sell Rate", "Qty", "Disc %", "Selling Total"]
         )
         cart_hdr = self.cart_table.horizontalHeader()
         cart_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -89,11 +90,13 @@ class BillingTab(QWidget):
         cart_hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         cart_hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
         cart_hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        self.cart_table.setColumnWidth(1, 98)
-        self.cart_table.setColumnWidth(2, 68)
-        self.cart_table.setColumnWidth(3, 58)
-        self.cart_table.setColumnWidth(4, 62)
-        self.cart_table.setColumnWidth(5, 76)
+        cart_hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+        self.cart_table.setColumnWidth(1, 90)
+        self.cart_table.setColumnWidth(2, 108)
+        self.cart_table.setColumnWidth(3, 68)
+        self.cart_table.setColumnWidth(4, 56)
+        self.cart_table.setColumnWidth(5, 60)
+        self.cart_table.setColumnWidth(6, 82)
         self.cart_table.verticalHeader().setVisible(False)
         self.cart_table.verticalHeader().setDefaultSectionSize(40)
         self.cart_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -119,6 +122,8 @@ class BillingTab(QWidget):
         self.vehicle_edit.setPlaceholderText("e.g. KA-01-AB-1234 / Swift")
         self.payment_combo = QComboBox()
         self.payment_combo.addItems(["Cash", "UPI", "Card", "Bank Transfer", "Credit"])
+        self.notes_edit = QLineEdit()
+        self.notes_edit.setPlaceholderText("Optional bill notes / remarks")
 
         for r, (label_text, widget) in enumerate(
             (
@@ -126,6 +131,7 @@ class BillingTab(QWidget):
                 ("Phone:", self.cust_phone_edit),
                 ("Vehicle:", self.vehicle_edit),
                 ("Payment:", self.payment_combo),
+                ("Notes:", self.notes_edit),
             )
         ):
             lbl = QLabel(label_text)
@@ -146,7 +152,19 @@ class BillingTab(QWidget):
         totals_grid.setColumnStretch(0, 1)
         totals_grid.setColumnStretch(1, 1)
 
-        lbl_sub = QLabel("Subtotal")
+        lbl_actual = QLabel("Actual Amt (Cost)")
+        lbl_actual.setStyleSheet("font-size: 12px; font-weight: 600; color: #111827;")
+        self.actual_total_lbl = QLabel("0.00")
+        self.actual_total_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.actual_total_lbl.setStyleSheet("font-size: 12.5px; font-weight: 700; color: #111827;")
+
+        lbl_auto_disc = QLabel("Auto Disc (vs Actual)")
+        lbl_auto_disc.setStyleSheet("font-size: 12px; font-weight: 600; color: #4B5563;")
+        self.auto_disc_lbl = QLabel("-")
+        self.auto_disc_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.auto_disc_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #059669;")
+
+        lbl_sub = QLabel("Selling Subtotal")
         lbl_sub.setStyleSheet("font-size: 12.5px; font-weight: 600; color: #4B5563;")
         self.subtotal_lbl = QLabel("0.00")
         self.subtotal_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -187,15 +205,19 @@ class BillingTab(QWidget):
         self.grand_total_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.grand_total_lbl.setStyleSheet("font-size: 18px; font-weight: 800; color: #059669;")
 
-        totals_grid.addWidget(lbl_sub, 0, 0)
-        totals_grid.addWidget(self.subtotal_lbl, 0, 1)
-        totals_grid.addWidget(lbl_disc, 1, 0)
-        totals_grid.addWidget(self.discount_spin, 1, 1, Qt.AlignmentFlag.AlignRight)
-        totals_grid.addWidget(lbl_tax, 2, 0)
-        totals_grid.addWidget(self.tax_spin, 2, 1, Qt.AlignmentFlag.AlignRight)
-        totals_grid.addWidget(divider, 3, 0, 1, 2)
-        totals_grid.addWidget(lbl_grand, 4, 0)
-        totals_grid.addWidget(self.grand_total_lbl, 4, 1)
+        totals_grid.addWidget(lbl_actual, 0, 0)
+        totals_grid.addWidget(self.actual_total_lbl, 0, 1)
+        totals_grid.addWidget(lbl_auto_disc, 1, 0)
+        totals_grid.addWidget(self.auto_disc_lbl, 1, 1)
+        totals_grid.addWidget(lbl_sub, 2, 0)
+        totals_grid.addWidget(self.subtotal_lbl, 2, 1)
+        totals_grid.addWidget(lbl_disc, 3, 0)
+        totals_grid.addWidget(self.discount_spin, 3, 1, Qt.AlignmentFlag.AlignRight)
+        totals_grid.addWidget(lbl_tax, 4, 0)
+        totals_grid.addWidget(self.tax_spin, 4, 1, Qt.AlignmentFlag.AlignRight)
+        totals_grid.addWidget(divider, 5, 0, 1, 2)
+        totals_grid.addWidget(lbl_grand, 6, 0)
+        totals_grid.addWidget(self.grand_total_lbl, 6, 1)
         totals_card.body_layout.addLayout(totals_grid)
         totals_card.body_layout.addStretch()
 
@@ -250,10 +272,10 @@ class BillingTab(QWidget):
         hist_card.body_layout.addWidget(self.inv_table, 1)
 
         hist_btns = QHBoxLayout()
-        preview_btn = QPushButton("Preview / Print (A5)")
+        preview_btn = QPushButton("Preview / Print Bill")
         preview_btn.setProperty("variant", "primary")
         preview_btn.clicked.connect(self._preview_selected_invoice)
-        pdf_btn = QPushButton("Save PDF (A5)")
+        pdf_btn = QPushButton("Save PDF")
         pdf_btn.clicked.connect(self._save_selected_invoice_pdf)
         hist_btns.addWidget(preview_btn)
         hist_btns.addWidget(pdf_btn)
@@ -312,6 +334,7 @@ class BillingTab(QWidget):
                     return False
                 item.quantity += 1
                 item.max_available = part.quantity
+                item.cost_price = part.cost_price
                 self._refresh_cart_table()
                 return True
 
@@ -324,6 +347,7 @@ class BillingTab(QWidget):
                 unit_price=part.selling_price,
                 quantity=1,
                 max_available=part.quantity,
+                cost_price=part.cost_price,
             )
         )
         self._refresh_cart_table()
@@ -344,6 +368,7 @@ class BillingTab(QWidget):
                     continue
                 existing.quantity += 1
                 existing.max_available = part.quantity
+                existing.cost_price = part.cost_price
             else:
                 self.cart.append(
                     CartItem(
@@ -354,6 +379,7 @@ class BillingTab(QWidget):
                         unit_price=part.selling_price,
                         quantity=1,
                         max_available=part.quantity,
+                        cost_price=part.cost_price,
                     )
                 )
             added_count += 1
@@ -366,15 +392,27 @@ class BillingTab(QWidget):
                 + "\n- ".join(skipped),
             )
 
+    @staticmethod
+    def _format_cart_actual(item: CartItem, currency: str) -> str:
+        base = f"{currency}{item.actual_total:.2f}"
+        if item.actual_total > item.line_total and item.actual_total > 0:
+            return f"{base} ({item.effective_discount_percent:.1f}%)"
+        return base
+
     def _refresh_cart_table(self) -> None:
         currency = self.db.get_setting("currency_symbol", "₹")
         self.cart_table.setRowCount(len(self.cart))
         for r, item in enumerate(self.cart):
             self.cart_table.setItem(r, 0, QTableWidgetItem(item.name))
             self.cart_table.setItem(r, 1, QTableWidgetItem(item.barcode or item.part_number or "-"))
+
+            actual_item = QTableWidgetItem(self._format_cart_actual(item, currency))
+            actual_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.cart_table.setItem(r, 2, actual_item)
+
             rate_item = QTableWidgetItem(f"{currency}{item.unit_price:.2f}")
             rate_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            self.cart_table.setItem(r, 2, rate_item)
+            self.cart_table.setItem(r, 3, rate_item)
 
             qty_spin = QSpinBox()
             qty_spin.setRange(1, max(1, item.max_available))
@@ -382,7 +420,7 @@ class BillingTab(QWidget):
             qty_spin.setAlignment(Qt.AlignmentFlag.AlignRight)
             qty_spin.setMinimumHeight(28)
             qty_spin.valueChanged.connect(lambda val, row=r: self._on_qty_changed(row, val))
-            self.cart_table.setCellWidget(r, 3, qty_spin)
+            self.cart_table.setCellWidget(r, 4, qty_spin)
 
             disc_spin = QDoubleSpinBox()
             disc_spin.setRange(0.0, 100.0)
@@ -391,11 +429,11 @@ class BillingTab(QWidget):
             disc_spin.setAlignment(Qt.AlignmentFlag.AlignRight)
             disc_spin.setMinimumHeight(28)
             disc_spin.valueChanged.connect(lambda val, row=r: self._on_disc_changed(row, val))
-            self.cart_table.setCellWidget(r, 4, disc_spin)
+            self.cart_table.setCellWidget(r, 5, disc_spin)
 
             total_item = QTableWidgetItem(f"{currency}{item.line_total:.2f}")
             total_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            self.cart_table.setItem(r, 5, total_item)
+            self.cart_table.setItem(r, 6, total_item)
 
         self._update_totals()
 
@@ -403,7 +441,10 @@ class BillingTab(QWidget):
         if 0 <= row < len(self.cart):
             self.cart[row].quantity = val
             currency = self.db.get_setting("currency_symbol", "₹")
-            total_item = self.cart_table.item(row, 5)
+            actual_item = self.cart_table.item(row, 2)
+            if actual_item:
+                actual_item.setText(self._format_cart_actual(self.cart[row], currency))
+            total_item = self.cart_table.item(row, 6)
             if total_item:
                 total_item.setText(f"{currency}{self.cart[row].line_total:.2f}")
             self._update_totals()
@@ -412,18 +453,29 @@ class BillingTab(QWidget):
         if 0 <= row < len(self.cart):
             self.cart[row].discount_percent = val
             currency = self.db.get_setting("currency_symbol", "₹")
-            total_item = self.cart_table.item(row, 5)
+            actual_item = self.cart_table.item(row, 2)
+            if actual_item:
+                actual_item.setText(self._format_cart_actual(self.cart[row], currency))
+            total_item = self.cart_table.item(row, 6)
             if total_item:
                 total_item.setText(f"{currency}{self.cart[row].line_total:.2f}")
             self._update_totals()
 
     def _update_totals(self) -> None:
         currency = self.db.get_setting("currency_symbol", "₹")
+        actual_tot = round(sum(i.actual_total for i in self.cart), 2)
         subtotal = round(sum(i.line_total for i in self.cart), 2)
+        if actual_tot > subtotal and actual_tot > 0:
+            diff = round(actual_tot - subtotal, 2)
+            pct = round((diff / actual_tot) * 100.0, 1)
+            self.auto_disc_lbl.setText(f"-{currency}{diff:,.2f} ({pct:.1f}%)")
+        else:
+            self.auto_disc_lbl.setText("-")
         discount = min(self.discount_spin.value(), subtotal)
         taxable = max(0.0, subtotal - discount)
         tax_amt = round(taxable * (self.tax_spin.value() / 100.0), 2)
         grand = round(taxable + tax_amt, 2)
+        self.actual_total_lbl.setText(f"{currency}{actual_tot:,.2f}")
         self.subtotal_lbl.setText(f"{currency}{subtotal:,.2f}")
         self.grand_total_lbl.setText(f"{currency}{grand:,.2f}")
 
@@ -460,6 +512,7 @@ class BillingTab(QWidget):
                 overall_discount_amount=self.discount_spin.value(),
                 tax_percent=self.tax_spin.value(),
                 payment_method=self.payment_combo.currentText(),
+                notes=self.notes_edit.text(),
             )
         except ValueError as exc:
             QMessageBox.warning(self, "Checkout Failed", str(exc))
@@ -469,6 +522,7 @@ class BillingTab(QWidget):
         self.cust_name_edit.setText("Walk-in Customer")
         self.cust_phone_edit.clear()
         self.vehicle_edit.clear()
+        self.notes_edit.clear()
         self.refresh_invoices()
         self.inventory_changed.emit()
 
@@ -479,9 +533,15 @@ class BillingTab(QWidget):
             "Sale Completed",
             f"Invoice {invoice.invoice_number} created!\nGrand Total: {currency}{invoice.grand_total:,.2f}\n\nOpen print preview now?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
         )
         if reply == QMessageBox.StandardButton.Yes:
-            show_receipt_preview(self, invoice, settings)
+            show_receipt_preview(
+                self,
+                invoice,
+                settings,
+                on_preferences_changed=self._save_print_preferences,
+            )
 
     def refresh_invoices(self) -> None:
         currency = self.db.get_setting("currency_symbol", "₹")
@@ -533,12 +593,21 @@ class BillingTab(QWidget):
         inv_id = self._invoices_cache[row].id
         return self.db.get_invoice_with_items(inv_id) if inv_id is not None else None
 
+    def _save_print_preferences(self, updates: dict[str, str]) -> None:
+        self.db.update_settings(updates)
+        self.print_preferences_saved.emit()
+
     def _preview_selected_invoice(self) -> None:
         inv = self._selected_invoice()
         if inv is None:
             QMessageBox.information(self, "Select Invoice", "Please select an invoice from the history list.")
             return
-        show_receipt_preview(self, inv, self.db.get_settings())
+        show_receipt_preview(
+            self,
+            inv,
+            self.db.get_settings(),
+            on_preferences_changed=self._save_print_preferences,
+        )
 
     def _save_selected_invoice_pdf(self) -> None:
         inv = self._selected_invoice()
@@ -549,7 +618,7 @@ class BillingTab(QWidget):
         file_path, _ = QFileDialog.getSaveFileName(
             self,
             "Save Receipt as PDF",
-            str(EXPORTS_DIR / f"{inv.invoice_number}.pdf"),
+            str(EXPORTS_DIR / f"{safe_filename_part(inv.invoice_number)}.pdf"),
             "PDF Files (*.pdf)",
         )
         if not file_path:

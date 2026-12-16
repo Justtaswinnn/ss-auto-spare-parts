@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from datetime import datetime
 import hashlib
 import hmac
+import math
 import os
 from pathlib import Path
 import shutil
@@ -378,7 +379,21 @@ class DatabaseManager:
         cleaned = (barcode or "").strip()
         return cleaned if cleaned else None
 
+    @staticmethod
+    def _validate_part_fields(part: Part) -> None:
+        if not (part.name or "").strip():
+            raise ValueError("Part name is required.")
+        for label, val in (("Cost price", part.cost_price), ("Selling price", part.selling_price)):
+            fval = float(val)
+            if not math.isfinite(fval) or fval < 0.0:
+                raise ValueError(f"{label} cannot be negative.")
+        if int(part.quantity) < 0:
+            raise ValueError("Stock quantity cannot be negative.")
+        if int(part.min_stock) < 0:
+            raise ValueError("Minimum stock cannot be negative.")
+
     def add_part(self, part: Part, mark_new: bool = True) -> int:
+        self._validate_part_fields(part)
         now = self._now_iso()
         barcode_val = self._normalize_barcode(part.barcode)
         part_uuid = self._new_sync_uuid()
@@ -429,6 +444,7 @@ class DatabaseManager:
     def update_part(self, part: Part) -> None:
         if part.id is None:
             raise ValueError("Part ID is required for update.")
+        self._validate_part_fields(part)
         now = self._now_iso()
         barcode_val = self._normalize_barcode(part.barcode)
         with self._connect() as conn:
@@ -733,30 +749,51 @@ class DatabaseManager:
         if not cart_items:
             raise ValueError("Cannot create an invoice with an empty cart.")
 
+        tax_pct = float(tax_percent)
+        if not math.isfinite(tax_pct) or not (0.0 <= tax_pct <= 100.0):
+            raise ValueError("Tax percentage must be between 0 and 100.")
+        overall_disc = float(overall_discount_amount)
+        if not math.isfinite(overall_disc) or overall_disc < 0.0:
+            raise ValueError("Overall discount cannot be negative.")
+
         now = self._now_iso()
         with self._connect() as conn:
-            # Verify stock availability and snapshot cost_price for all lines atomically
+            # Verify stock availability (aggregating duplicate part_ids) and pricing bounds atomically
             part_costs: dict[int, float] = {}
+            requested_by_part: dict[int, int] = {}
+            stock_by_part: dict[int, tuple[str, int]] = {}
             for item in cart_items:
-                row = conn.execute(
-                    "SELECT id, name, quantity, cost_price FROM parts WHERE id = ?",
-                    (item.part_id,),
-                ).fetchone()
-                if row is None:
-                    raise ValueError(f"Part '{item.name}' no longer exists.")
-                avail = int(row["quantity"])
-                if item.quantity <= 0:
+                qty = int(item.quantity)
+                unit_price = float(item.unit_price)
+                item_disc = float(item.discount_percent)
+                if qty <= 0:
                     raise ValueError(f"Invalid quantity for '{item.name}'.")
-                if avail < item.quantity:
+                if not math.isfinite(unit_price) or unit_price < 0.0:
+                    raise ValueError(f"Unit price cannot be negative for '{item.name}'.")
+                if not math.isfinite(item_disc) or not (0.0 <= item_disc <= 100.0):
+                    raise ValueError(f"Item discount must be between 0% and 100% for '{item.name}'.")
+
+                if item.part_id not in stock_by_part:
+                    row = conn.execute(
+                        "SELECT id, name, quantity, cost_price FROM parts WHERE id = ?",
+                        (item.part_id,),
+                    ).fetchone()
+                    if row is None:
+                        raise ValueError(f"Part '{item.name}' no longer exists.")
+                    stock_by_part[item.part_id] = (str(row["name"]), int(row["quantity"]))
+                    part_costs[item.part_id] = max(0.0, float(row["cost_price"]))
+
+                part_name_db, avail = stock_by_part[item.part_id]
+                requested_by_part[item.part_id] = requested_by_part.get(item.part_id, 0) + qty
+                if avail < requested_by_part[item.part_id]:
                     raise ValueError(
-                        f"Insufficient stock for '{row['name']}': available {avail}, requested {item.quantity}."
+                        f"Insufficient stock for '{part_name_db}': available {avail}, requested {requested_by_part[item.part_id]}."
                     )
-                part_costs[item.part_id] = float(row["cost_price"])
 
             subtotal = round(sum(item.line_total for item in cart_items), 2)
-            discount = max(0.0, min(float(overall_discount_amount), subtotal))
+            discount = max(0.0, min(overall_disc, subtotal))
             taxable = max(0.0, subtotal - discount)
-            tax_amt = round(taxable * (float(tax_percent) / 100.0), 2)
+            tax_amt = round(taxable * (tax_pct / 100.0), 2)
             grand_total = round(taxable + tax_amt, 2)
             invoice_no = self._next_invoice_number(conn)
 
@@ -832,6 +869,8 @@ class DatabaseManager:
                     "SELECT quantity FROM parts WHERE id = ?", (item.part_id,)
                 ).fetchone()
                 new_qty = int(part_row["quantity"]) - int(item.quantity)
+                if new_qty < 0:
+                    raise ValueError(f"Insufficient stock for '{item.name}'.")
                 conn.execute(
                     "UPDATE parts SET quantity = ?, updated_at = ? WHERE id = ?",
                     (new_qty, now, item.part_id),

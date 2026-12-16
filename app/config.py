@@ -70,6 +70,11 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "currency_symbol": "₹",
     "tax_percent": "18.0",
     "receipt_footer": "Thank you for shopping at SS AUTO SPARE PARTS!",
+    "receipt_bill_title": "TAX INVOICE",
+    "receipt_terms": "Goods once sold will not be taken back. Subject to local jurisdiction.",
+    "receipt_paper_size": "A5",
+    "receipt_show_actual_amount": "1",
+    "receipt_default_printer": "",
     "serial_port": "",
     "serial_baudrate": "9600",
     "serial_autoconnect": "0",
@@ -104,6 +109,10 @@ SYNCABLE_STORE_SETTINGS_KEYS: tuple[str, ...] = (
     "currency_symbol",
     "tax_percent",
     "receipt_footer",
+    "receipt_bill_title",
+    "receipt_terms",
+    "receipt_paper_size",
+    "receipt_show_actual_amount",
 )
 
 SYNCABLE_SETTINGS_KEYS: tuple[str, ...] = SYNCABLE_STORE_SETTINGS_KEYS + (

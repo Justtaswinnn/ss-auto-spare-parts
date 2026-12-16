@@ -261,6 +261,7 @@ class MainWindow(QMainWindow):
         self.inventory_tab.send_parts_to_bill_requested.connect(self._send_parts_to_bill)
         self.scan_tab.inventory_changed.connect(self._on_inventory_changed)
         self.billing_tab.inventory_changed.connect(self._on_inventory_changed)
+        self.billing_tab.print_preferences_saved.connect(self._on_print_preferences_saved)
         self.scan_tab.send_to_bill_requested.connect(self._send_barcode_to_bill)
         self.settings_tab.settings_saved.connect(self._on_settings_saved)
         self.settings_tab.password_updated.connect(self.sync_tab.schedule_debounced_push)
@@ -391,8 +392,13 @@ class MainWindow(QMainWindow):
         self.dashboard_tab.refresh()
         self.inventory_tab.refresh()
         self._refresh_nav_badges()
+        self.billing_tab._refresh_cart_table()
         self.billing_tab.refresh_invoices()
         self.sync_tab.refresh_local_summary()
+        self.sync_tab.schedule_debounced_push()
+
+    def _on_print_preferences_saved(self) -> None:
+        self.settings_tab.load_settings()
         self.sync_tab.schedule_debounced_push()
 
     def _on_top_sync_clicked(self) -> None:

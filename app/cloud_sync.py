@@ -8,6 +8,7 @@ import hashlib
 import json
 from typing import Any
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from app.database import DatabaseManager
@@ -116,7 +117,16 @@ def _github_request(
     return data
 
 
+_ALLOWED_RAW_HOSTS = frozenset(
+    {"gist.githubusercontent.com", "raw.githubusercontent.com", "api.github.com"}
+)
+
+
 def _fetch_raw_url(raw_url: str, token: str, timeout: float = 30.0) -> str:
+    parsed = urllib.parse.urlparse(raw_url or "")
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or host not in _ALLOWED_RAW_HOSTS:
+        raise ValueError("Blocked unsafe remote Gist raw_url host.")
     req = urllib.request.Request(raw_url, headers=_build_headers(token, accept="text/plain"), method="GET")
     with urllib.request.urlopen(req, timeout=timeout, context=_get_ssl_context()) as resp:
         return resp.read().decode("utf-8")

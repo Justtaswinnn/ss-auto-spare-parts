@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Signal
+from PySide6.QtPrintSupport import QPrinterInfo
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import (
 from app.barcode_service import list_serial_ports
 from app.config import BACKUP_DIR
 from app.database import DatabaseManager
+from app.receipt_printer import PAPER_FORMATS
 from app.ui.widgets import SectionCard
 
 
@@ -70,6 +72,17 @@ class SettingsTab(QWidget):
         self.tax_spin.setSuffix(" %")
         self.tax_spin.setMinimumWidth(140)
         self.footer_edit = QLineEdit()
+        self.bill_title_edit = QLineEdit()
+        self.bill_title_edit.setPlaceholderText("e.g. TAX INVOICE, CASH MEMO, RETAIL BILL")
+        self.terms_edit = QLineEdit()
+        self.terms_edit.setPlaceholderText("Optional terms shown at bottom of bill")
+        self.paper_size_combo = QComboBox()
+        for key, fmt in PAPER_FORMATS.items():
+            self.paper_size_combo.addItem(fmt.label, key)
+        self.printer_combo = QComboBox()
+        self.show_actual_cb = QCheckBox(
+            "Show Actual Amount (Cost) alongside Selling Amount on bills"
+        )
 
         store_form.addRow("Store Name:", self.store_name_edit)
         store_form.addRow("Address:", self.store_address_edit)
@@ -77,7 +90,12 @@ class SettingsTab(QWidget):
         store_form.addRow("GSTIN / Tax ID:", self.store_gstin_edit)
         store_form.addRow("Currency Symbol:", self.currency_edit)
         store_form.addRow("Default Tax / GST:", self.tax_spin)
+        store_form.addRow("Bill Header Title:", self.bill_title_edit)
+        store_form.addRow("Default Paper Size:", self.paper_size_combo)
+        store_form.addRow("Default Printer:", self.printer_combo)
+        store_form.addRow("Bill Terms:", self.terms_edit)
         store_form.addRow("Receipt Footer:", self.footer_edit)
+        store_form.addRow(self.show_actual_cb)
         store_card.body_layout.addLayout(store_form)
 
         save_btn = QPushButton("Save Store && Scanner Settings")
@@ -170,7 +188,23 @@ class SettingsTab(QWidget):
         self.store_gstin_edit.setText(s.get("store_gstin", ""))
         self.currency_edit.setText(s.get("currency_symbol", "₹"))
         self.tax_spin.setValue(float(s.get("tax_percent", "18.0") or 0.0))
+        self.bill_title_edit.setText(s.get("receipt_bill_title", "TAX INVOICE"))
+        self.terms_edit.setText(s.get("receipt_terms", ""))
         self.footer_edit.setText(s.get("receipt_footer", ""))
+        self.show_actual_cb.setChecked(s.get("receipt_show_actual_amount", "1") != "0")
+
+        paper_idx = self.paper_size_combo.findData(s.get("receipt_paper_size", "A5"))
+        self.paper_size_combo.setCurrentIndex(paper_idx if paper_idx >= 0 else 0)
+
+        self.printer_combo.clear()
+        self.printer_combo.addItem("(System Default)", "")
+        for p_info in QPrinterInfo.availablePrinters():
+            pname = p_info.printerName()
+            self.printer_combo.addItem(pname, pname)
+        saved_printer = s.get("receipt_default_printer", "")
+        pr_idx = self.printer_combo.findData(saved_printer)
+        if pr_idx >= 0:
+            self.printer_combo.setCurrentIndex(pr_idx)
 
         self.wedge_global_cb.setChecked(s.get("wedge_global_capture", "1") == "1")
         self.beep_cb.setChecked(s.get("beep_on_scan", "1") == "1")
@@ -230,7 +264,12 @@ class SettingsTab(QWidget):
             "store_gstin": self.store_gstin_edit.text().strip(),
             "currency_symbol": self.currency_edit.text().strip() or "₹",
             "tax_percent": f"{self.tax_spin.value():.2f}",
+            "receipt_bill_title": self.bill_title_edit.text().strip() or "TAX INVOICE",
+            "receipt_paper_size": str(self.paper_size_combo.currentData() or "A5"),
+            "receipt_default_printer": str(self.printer_combo.currentData() or ""),
+            "receipt_terms": self.terms_edit.text().strip(),
             "receipt_footer": self.footer_edit.text().strip(),
+            "receipt_show_actual_amount": "1" if self.show_actual_cb.isChecked() else "0",
             "wedge_global_capture": "1" if self.wedge_global_cb.isChecked() else "0",
             "beep_on_scan": "1" if self.beep_cb.isChecked() else "0",
             "serial_port": str(self.serial_port_combo.currentData() or ""),

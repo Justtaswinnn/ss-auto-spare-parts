@@ -174,10 +174,10 @@ def import_parts_from_file(db: DatabaseManager, file_path: Path | str) -> dict[s
             brand=str(row.get("brand") or "").strip(),
             vehicle_compatibility=str(row.get("vehicle_compatibility") or row.get("vehicle") or "").strip(),
             rack_location=str(row.get("rack_location") or row.get("rack") or "").strip(),
-            cost_price=_parse_float(row.get("cost_price"), 0.0),
-            selling_price=_parse_float(row.get("selling_price"), 0.0),
-            quantity=_parse_int(row.get("quantity"), 0),
-            min_stock=_parse_int(row.get("min_stock"), 2),
+            cost_price=max(0.0, _parse_float(row.get("cost_price"), 0.0)),
+            selling_price=max(0.0, _parse_float(row.get("selling_price"), 0.0)),
+            quantity=max(0, _parse_int(row.get("quantity"), 0)),
+            min_stock=max(0, _parse_int(row.get("min_stock"), 2)),
             notes=str(row.get("notes") or "").strip(),
         )
         if existing:

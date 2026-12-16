@@ -13,6 +13,7 @@ import ssl
 import subprocess
 import sys
 from typing import Callable
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -295,7 +296,7 @@ def check_online_update(
         "User-Agent": "SS-Auto-Spare-Parts-Updater/1.0",
         "Accept": "application/json",
     }
-    if token.strip():
+    if token.strip() and _is_trusted_github_host(url):
         headers["Authorization"] = f"Bearer {token.strip()}"
 
     req = urllib.request.Request(url, headers=headers)
@@ -352,6 +353,16 @@ def check_online_update(
     )
 
 
+def _is_trusted_github_host(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url or "")
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host:
+        return False
+    return host in ("github.com", "api.github.com") or host.endswith(
+        (".github.com", ".githubusercontent.com")
+    )
+
+
 def download_update_file(
     url: str,
     dest_path: Path | str,
@@ -364,7 +375,7 @@ def download_update_file(
     dest = Path(dest_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     headers = {"User-Agent": "SS-Auto-Spare-Parts-Updater/1.0"}
-    if token.strip():
+    if token.strip() and _is_trusted_github_host(url):
         headers["Authorization"] = f"Bearer {token.strip()}"
         headers["Accept"] = "application/octet-stream"
     req = urllib.request.Request(url, headers=headers)
