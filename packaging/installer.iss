@@ -2,7 +2,7 @@
 
 #define MyAppName "SS Auto Spare Parts"
 #define MyAppDisplayName "SS AUTO SPARE PARTS"
-#define MyAppVersion "1.3.6"
+#define MyAppVersion "1.3.7"
 #define MyAppPublisher "SS AUTO SPARE PARTS"
 #define MyAppExeName "SS Auto Spare Parts.exe"
 #ifndef SourceDir
