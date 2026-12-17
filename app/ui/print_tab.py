@@ -464,19 +464,13 @@ class PrintTab(QWidget):
         self._clear_preview()
         self._preview_images = render_receipt_preview_images(inv, eff, opts, dpi=140)
 
-        avail_w = max(320, self.preview_scroll.viewport().width() - 36)
-        target_w = min(avail_w, 420 if opts.paper_size == "THERMAL_80" else 560)
-        for img in self._preview_images:
+        for _ in self._preview_images:
             lbl = QLabel()
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lbl.setStyleSheet("background: #FFFFFF; border: 1px solid #94A3B8;")
-            pix = QPixmap.fromImage(img).scaledToWidth(
-                target_w, Qt.TransformationMode.SmoothTransformation
-            )
-            lbl.setPixmap(pix)
-            lbl.setFixedSize(pix.size())
             self._preview_labels.append(lbl)
             self.preview_canvas_layout.addWidget(lbl, 0, Qt.AlignmentFlag.AlignHCenter)
+        self._rescale_preview_labels()
 
         if self._selected_preview_invoice is not None:
             self.preview_source_lbl.setText(
@@ -493,17 +487,25 @@ class PrintTab(QWidget):
             )
             self.reset_sample_btn.setVisible(False)
 
+    def _rescale_preview_labels(self) -> None:
+        if not self._preview_images or not self._preview_labels:
+            return
+        avail_w = max(320, self.preview_scroll.viewport().width() - 36)
+        target_w = min(avail_w, 420 if self._current_options().paper_size == "THERMAL_80" else 560)
+        for img, lbl in zip(self._preview_images, self._preview_labels):
+            pix = QPixmap.fromImage(img).scaledToWidth(
+                target_w, Qt.TransformationMode.SmoothTransformation
+            )
+            lbl.setPixmap(pix)
+            lbl.setFixedSize(pix.size())
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._rescale_preview_labels()
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        if self._preview_images and self._preview_labels:
-            avail_w = max(320, self.preview_scroll.viewport().width() - 36)
-            target_w = min(avail_w, 420 if self._current_options().paper_size == "THERMAL_80" else 560)
-            for img, lbl in zip(self._preview_images, self._preview_labels):
-                pix = QPixmap.fromImage(img).scaledToWidth(
-                    target_w, Qt.TransformationMode.SmoothTransformation
-                )
-                lbl.setPixmap(pix)
-                lbl.setFixedSize(pix.size())
+        self._rescale_preview_labels()
 
     def closeEvent(self, event) -> None:
         self._clear_preview()

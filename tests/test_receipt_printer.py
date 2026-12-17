@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QMarginsF
-from PySide6.QtGui import QImage, QPageLayout, QPageSize, QPainter
+from PySide6.QtGui import QImage, QPageLayout, QPageSize, QPainter, QPdfWriter
 from PySide6.QtPdf import QPdfDocument
 from PySide6.QtPrintSupport import QPrinter, QPrinterInfo
 from PySide6.QtWidgets import QApplication, QMessageBox
@@ -15,6 +15,7 @@ from app.config import SYNCABLE_SETTINGS_KEYS
 from app.database import DatabaseManager
 from app.models import CartItem, Part
 from app.receipt_printer import (
+    AdvancedPrintDialog,
     ReceiptOptions,
     ReceiptPreviewDialog,
     _compute_discount_and_savings,
@@ -22,6 +23,7 @@ from app.receipt_printer import (
     build_receipt_html,
     create_sample_test_invoice,
     direct_print_invoice,
+    open_printer_preferences_ui,
     paint_receipt_to_device,
     render_receipt_preview_images,
     save_receipt_pdf,
@@ -823,3 +825,100 @@ def test_dedicated_print_center_and_checkout_auto_print(
         win.close()
         win.deleteLater()
         app.processEvents()
+
+
+def test_advanced_print_dialog_live_preview_and_page_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    db = DatabaseManager(tmp_path / "adv_print.db")
+    cart: list[CartItem] = []
+    for idx in range(1, 25):
+        pid = db.add_part(
+            Part(
+                barcode=f"ADV-{idx:04d}",
+                part_number=f"AP-{idx:02d}",
+                name=f"Engine Gasket Component #{idx}",
+                cost_price=90.0 + idx,
+                selling_price=150.0 + idx * 2,
+                quantity=10,
+            )
+        )
+        cart.append(
+            CartItem(
+                part_id=pid,
+                barcode=f"ADV-{idx:04d}",
+                part_number=f"AP-{idx:02d}",
+                name=f"Engine Gasket Component #{idx}",
+                unit_price=150.0 + idx * 2,
+                quantity=1,
+                max_available=10,
+                cost_price=90.0 + idx,
+            )
+        )
+    inv = db.create_invoice(cart, customer_name="Workshop One", tax_percent=18.0)
+    settings = db.get_settings()
+
+    class _FakePrinter:
+        def __init__(self, name: str) -> None:
+            self._name = name
+
+        def printerName(self) -> str:
+            return self._name
+
+    printers = [_FakePrinter("EPSON L3150 Series"), _FakePrinter("Canon G670")]
+    dlg = AdvancedPrintDialog(
+        invoice=inv,
+        settings=settings,
+        options=ReceiptOptions.from_settings(settings),
+        printers=printers,  # type: ignore[arg-type]
+        selected_printer_name="Canon G670",
+        copies=2,
+    )
+    try:
+        assert dlg.printer_combo.currentData() == "Canon G670"
+        assert dlg.copies_spin.value() == 2
+        assert len(dlg._page_images) >= 2
+        assert dlg.preview_img_lbl.pixmap() is not None
+        assert dlg.preview_img_lbl.pixmap().isNull() is False
+        assert "Page 1 of" in dlg.preview_page_lbl.text()
+        assert dlg.selected_page_range() is None
+
+        # Step preview to page 2
+        dlg.next_page_btn.click()
+        assert "Page 2 of" in dlg.preview_page_lbl.text()
+
+        # Enable custom page range (2 to 2)
+        dlg.range_pages_radio.setChecked(True)
+        assert dlg.from_page_spin.isEnabled() is True
+        dlg.from_page_spin.setValue(2)
+        dlg.to_page_spin.setValue(2)
+        assert dlg.selected_page_range() == (2, 2)
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        app.processEvents()
+
+    # Verify page_range=(2, 2) renders strictly 1 page onto QPdfWriter
+    range_pdf = tmp_path / "page_2_only.pdf"
+    writer = QPdfWriter(str(range_pdf))
+    printed_pages = paint_receipt_to_device(
+        writer,
+        inv,
+        settings,
+        ReceiptOptions.from_settings(settings),
+        page_range=(2, 2),
+    )
+    assert printed_pages == 1
+    pdf_doc = QPdfDocument()
+    pdf_doc.load(str(range_pdf))
+    try:
+        assert pdf_doc.pageCount() == 1
+    finally:
+        pdf_doc.close()
+
+    # open_printer_preferences_ui refuses unvalidated printer names safely
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **kw: QMessageBox.StandardButton.Ok)
+    assert open_printer_preferences_ui("Evil && Inject.exe", printers=printers) is False  # type: ignore[arg-type]

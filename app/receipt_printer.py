@@ -6,6 +6,8 @@ from dataclasses import dataclass
 import html
 from pathlib import Path
 import re
+import subprocess
+import sys
 import tempfile
 from typing import Callable
 import uuid
@@ -28,20 +30,23 @@ from PySide6.QtGui import (
     QShortcut,
     QTextDocument,
 )
-from PySide6.QtPrintSupport import QPrintDialog, QPrinter, QPrinterInfo
+from PySide6.QtPrintSupport import QPrinter, QPrinterInfo
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
     QMessageBox,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QSpinBox,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
@@ -1466,8 +1471,9 @@ def paint_receipt_to_device(
     settings: dict[str, str],
     options: ReceiptOptions | None = None,
     preserve_printer_layout: bool = False,
+    page_range: tuple[int, int] | None = None,
 ) -> int:
-    """Paint the full multi-page bill vectorially onto any QPdfWriter or QPrinter."""
+    """Paint the full multi-page bill (or selected 1-based page range) vectorially onto a QPdfWriter or QPrinter."""
     opts = options or ReceiptOptions.from_settings(settings)
     fmt = get_paper_format(opts.paper_size)
     use_a5_on_a4 = _is_a5_on_a4(opts)
@@ -1482,6 +1488,15 @@ def paint_receipt_to_device(
             device.setPageLayout(_build_sheet_page_layout(fmt, opts))
     elif isinstance(device, QPrinter) and not preserve_printer_layout:
         configure_printer_for_format(device, fmt.key, a5_on_a4=use_a5_on_a4)
+
+    def _selected_indices(total_pages: int) -> list[int]:
+        if total_pages <= 0:
+            return []
+        if page_range is not None:
+            start_p = max(1, min(total_pages, int(page_range[0])))
+            end_p = max(start_p, min(total_pages, int(page_range[1])))
+            return list(range(start_p - 1, end_p))
+        return list(range(total_pages))
 
     if isinstance(device, QPrinter):
         # Begin QPainter on QPrinter first so live Win32 DC DPI & pageLayout metrics are initialized.
@@ -1501,20 +1516,21 @@ def paint_receipt_to_device(
                 continuous_thermal=False,
             )
             total_pages = len(pb.pages)
+            indices = _selected_indices(total_pages)
             draw_cut_guides = use_a5_on_a4 or _device_is_larger_than_a5(device, fmt)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-            for page_idx, ops in enumerate(pb.pages):
-                if page_idx > 0:
+            for out_idx, page_idx in enumerate(indices):
+                if out_idx > 0:
                     device.newPage()
                 painter.save()
                 painter.scale(scale, scale)
-                for op in ops:
+                for op in pb.pages[page_idx]:
                     op(painter, page_idx + 1, total_pages)
                 if draw_cut_guides:
                     _draw_a5_cut_guides(painter, fmt, logical_w, logical_h)
                 painter.restore()
-            return total_pages
+            return len(indices)
         finally:
             painter.end()
 
@@ -1531,6 +1547,7 @@ def paint_receipt_to_device(
         continuous_thermal=(fmt.key == "THERMAL_80" and isinstance(device, QPdfWriter)),
     )
     total_pages = len(pb.pages)
+    indices = _selected_indices(total_pages)
     draw_cut_guides = use_a5_on_a4 or _device_is_larger_than_a5(device, fmt)
 
     painter = QPainter()
@@ -1539,19 +1556,19 @@ def paint_receipt_to_device(
     try:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-        for page_idx, ops in enumerate(pb.pages):
-            if page_idx > 0 and isinstance(device, QPdfWriter):
+        for out_idx, page_idx in enumerate(indices):
+            if out_idx > 0 and isinstance(device, QPdfWriter):
                 device.newPage()
             painter.save()
             painter.scale(scale, scale)
-            for op in ops:
+            for op in pb.pages[page_idx]:
                 op(painter, page_idx + 1, total_pages)
             if draw_cut_guides:
                 _draw_a5_cut_guides(painter, fmt, logical_w, logical_h)
             painter.restore()
     finally:
         painter.end()
-    return total_pages
+    return len(indices)
 
 
 def render_receipt_preview_images(
@@ -1888,12 +1905,47 @@ def print_receipt_to_printer(
     settings: dict[str, str],
     options: ReceiptOptions | None = None,
     copies: int = 1,
+    page_range: tuple[int, int] | None = None,
 ) -> int:
     """Configure a QPrinter and print the receipt vectorially."""
     opts = options or ReceiptOptions.from_settings(settings)
     printer.setDocName(f"Invoice {invoice.invoice_number}")
     printer.setCopyCount(max(1, int(copies)))
-    return paint_receipt_to_device(printer, invoice, settings, opts)
+    return paint_receipt_to_device(printer, invoice, settings, opts, page_range=page_range)
+
+
+def open_printer_preferences_ui(
+    printer_name: str,
+    printers: list[QPrinterInfo] | None = None,
+    parent: QWidget | None = None,
+) -> bool:
+    """Open Windows driver Printing Preferences for a validated installed printer."""
+    pool = printers if printers is not None else list(QPrinterInfo.availablePrinters())
+    validated = next((p.printerName() for p in pool if p.printerName() == printer_name), "")
+    if not validated:
+        QMessageBox.information(
+            parent,
+            "Printer Not Found",
+            "Select an available Windows printer first to open its driver preferences.",
+        )
+        return False
+    if sys.platform != "win32":
+        QMessageBox.information(
+            parent,
+            "Driver Preferences",
+            "Windows Printing Preferences is only supported on Windows.",
+        )
+        return False
+    try:
+        subprocess.Popen(["rundll32.exe", "printui.dll,PrintUIEntry", "/e", "/n", validated])
+        return True
+    except Exception as exc:
+        QMessageBox.warning(
+            parent,
+            "Driver Preferences Failed",
+            f"Could not open Printing Preferences for '{validated}':\n{exc}",
+        )
+        return False
 
 
 def resolve_target_printer(preferred_name: str = "") -> QPrinterInfo | None:
@@ -1991,6 +2043,294 @@ def create_sample_test_invoice(settings: dict[str, str] | None = None) -> Invoic
         created_at="Test Print",
         items=items,
     )
+
+
+class AdvancedPrintDialog(QDialog):
+    """
+    In-app Print & Driver Setup dialog with live multi-page preview.
+
+    Replaces Windows 11's native QPrintDialog (which displays
+    "This app doesn't support print preview" for Win32/Qt apps) while still
+    giving direct access to printer selection, page ranges, copies, paper mode,
+    and Windows Printing Preferences for Epson/Canon drivers.
+    """
+
+    def __init__(
+        self,
+        invoice: Invoice,
+        settings: dict[str, str],
+        options: ReceiptOptions,
+        printers: list[QPrinterInfo],
+        selected_printer_name: str = "",
+        copies: int = 1,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.invoice = invoice
+        self.settings = dict(settings)
+        self.options = options
+        self._printers = list(printers) if printers else list(QPrinterInfo.availablePrinters())
+        self._selected_printer_name = selected_printer_name
+        self._initial_copies = max(1, min(20, int(copies)))
+        self._page_images: list[QImage] = []
+        self._current_preview_idx = 0
+
+        self.setWindowTitle(f"Print & Setup — {invoice.invoice_number}")
+        self.resize(840, 620)
+        self.setMinimumSize(680, 500)
+        self._build_ui()
+        self._render_preview()
+
+    def _build_ui(self) -> None:
+        root = QHBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(12)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+
+        # Left pane: Printer, Paper, Page Range, Copies, Driver Preferences
+        left = QFrame()
+        left.setStyleSheet("QFrame { background: #FFFFFF; border: 1px solid #E5E7EB; border-radius: 8px; }")
+        left_lay = QVBoxLayout(left)
+        left_lay.setContentsMargins(14, 14, 14, 14)
+        left_lay.setSpacing(12)
+
+        form = QFormLayout()
+        form.setVerticalSpacing(10)
+        form.setHorizontalSpacing(10)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+
+        self.printer_combo = QComboBox()
+        default_name = QPrinterInfo.defaultPrinterName()
+        for info in self._printers:
+            name = info.printerName()
+            label = f"{name} (Default)" if name == default_name else name
+            self.printer_combo.addItem(label, name)
+        if not self._printers:
+            self.printer_combo.addItem("(No printers detected)", "")
+        idx = self.printer_combo.findData(self._selected_printer_name)
+        if idx < 0 and default_name:
+            idx = self.printer_combo.findData(default_name)
+        if idx >= 0:
+            self.printer_combo.setCurrentIndex(idx)
+
+        self.driver_prefs_btn = QPushButton("Printer Preferences...")
+        self.driver_prefs_btn.setEnabled(bool(self._printers))
+        self.driver_prefs_btn.setToolTip(
+            "Open the Windows driver Printing Preferences (quality, tray, grayscale) for this printer"
+        )
+        self.driver_prefs_btn.clicked.connect(
+            lambda: open_printer_preferences_ui(
+                str(self.printer_combo.currentData() or ""),
+                self._printers,
+                self,
+            )
+        )
+
+        self.paper_combo = QComboBox()
+        for key, fmt in PAPER_FORMATS.items():
+            self.paper_combo.addItem(fmt.label, key)
+        p_idx = self.paper_combo.findData(self.options.paper_size)
+        if p_idx >= 0:
+            self.paper_combo.setCurrentIndex(p_idx)
+        self.paper_combo.currentIndexChanged.connect(self._on_controls_changed)
+
+        self.a5_on_a4_cb = QCheckBox("Keep A5 size on A4 sheet")
+        self.a5_on_a4_cb.setChecked(self.options.a5_on_a4)
+        self.a5_on_a4_cb.setEnabled(self.options.paper_size == "A5")
+        self.a5_on_a4_cb.toggled.connect(self._on_controls_changed)
+
+        self.copies_spin = QSpinBox()
+        self.copies_spin.setRange(1, 20)
+        self.copies_spin.setValue(self._initial_copies)
+        self.copies_spin.setFixedWidth(80)
+
+        self.all_pages_radio = QRadioButton("All pages")
+        self.all_pages_radio.setChecked(True)
+        self.range_pages_radio = QRadioButton("Pages:")
+        self.from_page_spin = QSpinBox()
+        self.to_page_spin = QSpinBox()
+        for sp in (self.from_page_spin, self.to_page_spin):
+            sp.setRange(1, 1)
+            sp.setEnabled(False)
+            sp.setFixedWidth(60)
+        self.range_pages_radio.toggled.connect(self._on_range_toggled)
+        self.from_page_spin.valueChanged.connect(self._on_from_page_changed)
+        self.to_page_spin.valueChanged.connect(self._on_to_page_changed)
+
+        range_row = QHBoxLayout()
+        range_row.setSpacing(6)
+        range_row.addWidget(self.range_pages_radio)
+        range_row.addWidget(self.from_page_spin)
+        range_row.addWidget(QLabel("to"))
+        range_row.addWidget(self.to_page_spin)
+        range_row.addStretch()
+
+        form.addRow("Printer:", self.printer_combo)
+        form.addRow("", self.driver_prefs_btn)
+        form.addRow("Bill Format:", self.paper_combo)
+        form.addRow("", self.a5_on_a4_cb)
+        form.addRow("Copies:", self.copies_spin)
+        form.addRow("Pages:", self.all_pages_radio)
+        form.addRow("", range_row)
+        left_lay.addLayout(form)
+        left_lay.addStretch()
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.print_btn = QPushButton("Print")
+        self.print_btn.setProperty("variant", "success")
+        self.print_btn.setEnabled(bool(self._printers))
+        self.print_btn.clicked.connect(self.accept)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(self.print_btn, 1)
+        btn_row.addWidget(cancel_btn)
+        left_lay.addLayout(btn_row)
+
+        # Right pane: Live Working Print Preview
+        right = QFrame()
+        right.setStyleSheet("QFrame { background: #FFFFFF; border: 1px solid #E5E7EB; border-radius: 8px; }")
+        right_lay = QVBoxLayout(right)
+        right_lay.setContentsMargins(10, 10, 10, 10)
+        right_lay.setSpacing(8)
+
+        nav_row = QHBoxLayout()
+        nav_row.setSpacing(8)
+        self.prev_page_btn = QPushButton("<")
+        self.prev_page_btn.setFixedWidth(32)
+        self.prev_page_btn.clicked.connect(lambda: self._step_page(-1))
+        self.preview_page_lbl = QLabel("Page 1 of 1")
+        self.preview_page_lbl.setStyleSheet("font-weight: 600; color: #334155;")
+        self.next_page_btn = QPushButton(">")
+        self.next_page_btn.setFixedWidth(32)
+        self.next_page_btn.clicked.connect(lambda: self._step_page(1))
+        nav_row.addStretch()
+        nav_row.addWidget(self.prev_page_btn)
+        nav_row.addWidget(self.preview_page_lbl)
+        nav_row.addWidget(self.next_page_btn)
+        nav_row.addStretch()
+        right_lay.addLayout(nav_row)
+
+        self.preview_scroll = QScrollArea()
+        self.preview_scroll.setWidgetResizable(True)
+        self.preview_scroll.setStyleSheet(
+            "QScrollArea { background-color: #CBD5E1; border: 1px solid #94A3B8; border-radius: 6px; }"
+        )
+        self.preview_canvas = QWidget()
+        self.preview_canvas.setStyleSheet("background-color: #CBD5E1;")
+        canvas_lay = QVBoxLayout(self.preview_canvas)
+        canvas_lay.setContentsMargins(12, 12, 12, 12)
+        canvas_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_img_lbl = QLabel()
+        self.preview_img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_img_lbl.setStyleSheet("background: #FFFFFF; border: 1px solid #94A3B8;")
+        canvas_lay.addWidget(self.preview_img_lbl)
+        self.preview_scroll.setWidget(self.preview_canvas)
+        right_lay.addWidget(self.preview_scroll, 1)
+
+        splitter.addWidget(left)
+        splitter.addWidget(right)
+        splitter.setStretchFactor(0, 2)
+        splitter.setStretchFactor(1, 3)
+        root.addWidget(splitter)
+
+    def current_options(self) -> ReceiptOptions:
+        return ReceiptOptions(
+            paper_size=str(self.paper_combo.currentData() or "A5"),
+            bill_title=self.options.bill_title,
+            show_bill_title=self.options.show_bill_title,
+            show_actual_amount=self.options.show_actual_amount,
+            show_terms=self.options.show_terms,
+            a5_on_a4=self.a5_on_a4_cb.isChecked(),
+        )
+
+    def selected_printer_name(self) -> str:
+        return str(self.printer_combo.currentData() or "").strip()
+
+    def selected_page_range(self) -> tuple[int, int] | None:
+        if self.all_pages_radio.isChecked():
+            return None
+        return (self.from_page_spin.value(), self.to_page_spin.value())
+
+    def _on_controls_changed(self) -> None:
+        self.a5_on_a4_cb.setEnabled(str(self.paper_combo.currentData() or "A5") == "A5")
+        self._render_preview()
+
+    def _on_range_toggled(self, checked: bool) -> None:
+        self.from_page_spin.setEnabled(checked)
+        self.to_page_spin.setEnabled(checked)
+
+    def _on_from_page_changed(self, val: int) -> None:
+        if val > self.to_page_spin.value():
+            self.to_page_spin.setValue(val)
+        self._current_preview_idx = max(0, val - 1)
+        self._update_preview_pixmap()
+
+    def _on_to_page_changed(self, val: int) -> None:
+        if val < self.from_page_spin.value():
+            self.from_page_spin.setValue(val)
+
+    def _step_page(self, delta: int) -> None:
+        if not self._page_images:
+            return
+        self._current_preview_idx = max(0, min(len(self._page_images) - 1, self._current_preview_idx + delta))
+        self._update_preview_pixmap()
+
+    def _render_preview(self) -> None:
+        opts = self.current_options()
+        self._page_images = render_receipt_preview_images(
+            self.invoice,
+            self.settings,
+            opts,
+            dpi=160,
+        )
+        total = max(1, len(self._page_images))
+        prev_to = self.to_page_spin.value()
+        for sp in (self.from_page_spin, self.to_page_spin):
+            sp.blockSignals(True)
+            sp.setRange(1, total)
+            sp.blockSignals(False)
+        self.from_page_spin.setValue(min(self.from_page_spin.value(), total))
+        self.to_page_spin.setValue(total if prev_to <= 1 or prev_to > total else prev_to)
+        self._current_preview_idx = min(self._current_preview_idx, total - 1)
+        self._update_preview_pixmap()
+
+    def _update_preview_pixmap(self) -> None:
+        total = len(self._page_images)
+        if total == 0:
+            self.preview_img_lbl.clear()
+            self.preview_page_lbl.setText("Page 0 of 0")
+            self.prev_page_btn.setEnabled(False)
+            self.next_page_btn.setEnabled(False)
+            return
+        idx = max(0, min(total - 1, self._current_preview_idx))
+        img = self._page_images[idx]
+        avail_w = max(280, self.preview_scroll.viewport().width() - 32)
+        target_w = min(avail_w, 380 if self.current_options().paper_size == "THERMAL_80" else 460)
+        pix = QPixmap.fromImage(img).scaledToWidth(
+            target_w, Qt.TransformationMode.SmoothTransformation
+        )
+        self.preview_img_lbl.setPixmap(pix)
+        self.preview_img_lbl.setFixedSize(pix.size())
+        self.preview_page_lbl.setText(f"Page {idx + 1} of {total}")
+        self.prev_page_btn.setEnabled(idx > 0)
+        self.next_page_btn.setEnabled(idx + 1 < total)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._update_preview_pixmap()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_preview_pixmap()
+
+    def closeEvent(self, event) -> None:
+        self.preview_img_lbl.clear()
+        self._page_images.clear()
+        self._printers.clear()
+        super().closeEvent(event)
 
 
 class ReceiptPreviewDialog(QDialog):
@@ -2282,6 +2622,11 @@ class ReceiptPreviewDialog(QDialog):
         if self._fit_width:
             self._apply_zoom_to_labels()
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._fit_width:
+            self._apply_zoom_to_labels()
+
     def closeEvent(self, event) -> None:
         for lbl in self._page_labels:
             lbl.clear()
@@ -2375,42 +2720,77 @@ class ReceiptPreviewDialog(QDialog):
         info = self._selected_printer_info()
         self.options = self._current_options()
         self._persist_preferences()
+        dlg = AdvancedPrintDialog(
+            invoice=self.invoice,
+            settings=self.settings,
+            options=self.options,
+            printers=self._printers,
+            selected_printer_name=info.printerName() if info is not None else "",
+            copies=self.copies_spin.value(),
+            parent=self,
+        )
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            chosen_name = dlg.selected_printer_name()
+            new_opts = dlg.current_options()
+            chosen_copies = dlg.copies_spin.value()
+            page_range = dlg.selected_page_range()
+        finally:
+            dlg.deleteLater()
+
+        # Sync any adjusted options back to ReceiptPreviewDialog
+        p_idx = self.paper_combo.findData(new_opts.paper_size)
+        if p_idx >= 0:
+            self.paper_combo.blockSignals(True)
+            self.paper_combo.setCurrentIndex(p_idx)
+            self.paper_combo.blockSignals(False)
+        self.a5_on_a4_cb.blockSignals(True)
+        self.a5_on_a4_cb.setChecked(new_opts.a5_on_a4)
+        self.a5_on_a4_cb.setEnabled(new_opts.paper_size == "A5")
+        self.a5_on_a4_cb.blockSignals(False)
+        pr_idx = self.printer_combo.findData(chosen_name)
+        if pr_idx >= 0:
+            self.printer_combo.setCurrentIndex(pr_idx)
+        self.copies_spin.setValue(chosen_copies)
+        self.options = self._current_options()
+        self._persist_preferences()
+        self._render_preview()
+
+        target_info = resolve_target_printer(chosen_name)
+        if target_info is None:
+            QMessageBox.information(
+                self,
+                "No Printer Available",
+                "No Windows printer is available. Use 'Save PDF...' or 'Open PDF' instead.",
+            )
+            return
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         QApplication.processEvents()
         try:
-            printer = (
-                QPrinter(info, QPrinter.PrinterMode.HighResolution)
-                if info is not None
-                else QPrinter(QPrinter.PrinterMode.HighResolution)
-            )
-            configure_printer_for_format(
+            printer = QPrinter(target_info, QPrinter.PrinterMode.HighResolution)
+            if not printer.isValid():
+                raise RuntimeError(f"Printer '{target_info.printerName()}' is not ready.")
+            pages = print_receipt_to_printer(
                 printer,
-                self.options.paper_size,
-                a5_on_a4=_is_a5_on_a4(self.options),
+                self.invoice,
+                self.settings,
+                self.options,
+                copies=chosen_copies,
+                page_range=page_range,
             )
-            printer.setCopyCount(self.copies_spin.value())
+            self.status_lbl.setText(
+                f"Printed {pages} page(s) ({chosen_copies} copy/copies) to {target_info.printerName()}."
+            )
+            QMessageBox.information(
+                self,
+                "Print Sent",
+                f"Invoice {self.invoice.invoice_number} sent to:\n{target_info.printerName()}",
+            )
         except Exception as exc:
+            QMessageBox.warning(self, "Print Error", f"Printing failed:\n{exc}")
+        finally:
             QApplication.restoreOverrideCursor()
-            QMessageBox.warning(self, "Printer Unavailable", f"Could not open printer setup:\n{exc}")
-            return
-        QApplication.restoreOverrideCursor()
-
-        dlg = QPrintDialog(printer, self)
-        dlg.setWindowTitle(f"Print Invoice - {self.invoice.invoice_number}")
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            try:
-                pages = paint_receipt_to_device(
-                    printer,
-                    self.invoice,
-                    self.settings,
-                    self.options,
-                    preserve_printer_layout=True,
-                )
-                self.status_lbl.setText(
-                    f"Printed {pages} page(s) via {printer.printerName() or 'selected printer'}."
-                )
-            except Exception as exc:
-                QMessageBox.warning(self, "Print Error", f"Printing failed:\n{exc}")
 
     def _on_save_pdf(self) -> None:
         self.options = self._current_options()

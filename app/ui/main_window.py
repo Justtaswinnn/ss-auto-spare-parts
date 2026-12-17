@@ -105,7 +105,7 @@ class MainWindow(QMainWindow):
         self.store_title_lbl = QLabel(self.db.get_setting("store_name", APP_NAME))
         self.store_title_lbl.setObjectName("BrandTitle")
         self.store_title_lbl.setWordWrap(True)
-        sub_lbl = QLabel("Inventory && Barcode POS")
+        sub_lbl = QLabel("Inventory & Barcode POS")
         sub_lbl.setObjectName("BrandSub")
         brand_text_col.addWidget(self.store_title_lbl)
         brand_text_col.addWidget(sub_lbl)
