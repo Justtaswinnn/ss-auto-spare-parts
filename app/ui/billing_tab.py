@@ -28,7 +28,12 @@ from app.config import EXPORTS_DIR
 from app.database import DatabaseManager
 from app.import_export import export_invoices_xlsx
 from app.models import CartItem, Invoice, Part
-from app.receipt_printer import safe_filename_part, save_receipt_pdf, show_receipt_preview
+from app.receipt_printer import (
+    direct_print_invoice,
+    safe_filename_part,
+    save_receipt_pdf,
+    show_receipt_preview,
+)
 from app.ui.theme import ThemeSpec, get_active_theme
 from app.ui.widgets import ConfirmDangerDialog, SectionCard
 
@@ -613,6 +618,62 @@ class BillingTab(QWidget):
 
         settings = self.db.get_settings()
         currency = settings.get("currency_symbol", "₹")
+        auto_mode = (settings.get("receipt_auto_print_mode") or "ask").strip().lower()
+        try:
+            default_copies = max(1, min(20, int(settings.get("receipt_default_copies", "1") or 1)))
+        except (TypeError, ValueError):
+            default_copies = 1
+
+        if auto_mode == "direct":
+            try:
+                printer_name, pages = direct_print_invoice(
+                    invoice,
+                    settings,
+                    copies=default_copies,
+                )
+                QMessageBox.information(
+                    self,
+                    "Sale Completed & Printed",
+                    f"Invoice {invoice.invoice_number} created!\n"
+                    f"Grand Total: {currency}{invoice.grand_total:,.2f}\n\n"
+                    f"Sent {pages} page(s) ({default_copies} copy/copies) to:\n{printer_name}",
+                )
+                return
+            except Exception as exc:
+                open_prev = QMessageBox.warning(
+                    self,
+                    "Sale Completed — Direct Print Failed",
+                    f"Invoice {invoice.invoice_number} was saved ({currency}{invoice.grand_total:,.2f}), "
+                    f"but direct print failed:\n{exc}\n\nOpen Print Preview instead?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if open_prev == QMessageBox.StandardButton.Yes:
+                    show_receipt_preview(
+                        self,
+                        invoice,
+                        settings,
+                        on_preferences_changed=self._save_print_preferences,
+                    )
+                return
+
+        if auto_mode == "preview":
+            show_receipt_preview(
+                self,
+                invoice,
+                settings,
+                on_preferences_changed=self._save_print_preferences,
+            )
+            return
+
+        if auto_mode == "none":
+            QMessageBox.information(
+                self,
+                "Sale Completed",
+                f"Invoice {invoice.invoice_number} created!\nGrand Total: {currency}{invoice.grand_total:,.2f}",
+            )
+            return
+
         reply = QMessageBox.question(
             self,
             "Sale Completed",

@@ -137,6 +137,7 @@ class SettingsTab(QWidget):
         self._settings_snapshot: dict[str, str] = {}
         self._selected_theme_id: str = DEFAULT_THEME_ID
         self._theme_cards: dict[str, _ThemeOptionCard] = {}
+        self.known_printers: list[QPrinterInfo] = []
         self._build_ui()
         self.load_settings(refresh_hardware=True)
 
@@ -199,6 +200,14 @@ class SettingsTab(QWidget):
         self.paper_size_combo = QComboBox()
         for key, fmt in PAPER_FORMATS.items():
             self.paper_size_combo.addItem(fmt.label, key)
+        self.a5_on_a4_cb = QCheckBox(
+            "Print A5 bill on A4 paper (keep A5 size, do not stretch across whole A4 sheet)"
+        )
+        self.a5_on_a4_cb.setToolTip(
+            "Keep checked when printing A5 bills onto A4 paper sheets (e.g. Epson/HP/Canon A4 trays) "
+            "so the bill stays A5-sized instead of stretching over the full page. Uncheck only when loading cut A5 sheets."
+        )
+        self.paper_size_combo.currentIndexChanged.connect(self._sync_a5_on_a4_state)
         self.printer_combo = QComboBox()
         self.show_actual_cb = QCheckBox(
             "Show MRP alongside Selling Amount on bills"
@@ -213,6 +222,7 @@ class SettingsTab(QWidget):
         store_form.addRow("Bill Header Title:", self.bill_title_edit)
         store_form.addRow(self.show_bill_title_cb)
         store_form.addRow("Default Paper Size:", self.paper_size_combo)
+        store_form.addRow("", self.a5_on_a4_cb)
         store_form.addRow("Default Printer:", self.printer_combo)
         store_form.addRow("Bill Terms:", self.terms_edit)
         store_form.addRow("Receipt Footer:", self.footer_edit)
@@ -319,11 +329,14 @@ class SettingsTab(QWidget):
 
         paper_idx = self.paper_size_combo.findData(s.get("receipt_paper_size", "A5"))
         self.paper_size_combo.setCurrentIndex(paper_idx if paper_idx >= 0 else 0)
+        self.a5_on_a4_cb.setChecked(s.get("receipt_a5_on_a4", "1") != "0")
+        self._sync_a5_on_a4_state()
 
         if refresh_hardware or self.printer_combo.count() == 0:
+            self.known_printers = list(QPrinterInfo.availablePrinters())
             self.printer_combo.clear()
             self.printer_combo.addItem("(System Default)", "")
-            for p_info in QPrinterInfo.availablePrinters():
+            for p_info in self.known_printers:
                 pname = p_info.printerName()
                 self.printer_combo.addItem(pname, pname)
         saved_printer = s.get("receipt_default_printer", "")
@@ -356,6 +369,9 @@ class SettingsTab(QWidget):
         self.refresh_password_status()
         self._settings_snapshot = self._raw_form_state()
 
+    def _sync_a5_on_a4_state(self) -> None:
+        self.a5_on_a4_cb.setEnabled(str(self.paper_size_combo.currentData() or "A5") == "A5")
+
     def _sync_theme_card_selection(self) -> None:
         for tid, card in self._theme_cards.items():
             card.set_selected(tid == self._selected_theme_id)
@@ -385,6 +401,7 @@ class SettingsTab(QWidget):
             "receipt_bill_title": self.bill_title_edit.text(),
             "receipt_show_bill_title": "1" if self.show_bill_title_cb.isChecked() else "0",
             "receipt_paper_size": str(self.paper_size_combo.currentData() or "A5"),
+            "receipt_a5_on_a4": "1" if self.a5_on_a4_cb.isChecked() else "0",
             "receipt_default_printer": str(self.printer_combo.currentData() or ""),
             "receipt_terms": self.terms_edit.text(),
             "receipt_footer": self.footer_edit.text(),
@@ -447,6 +464,7 @@ class SettingsTab(QWidget):
             "receipt_bill_title": self.bill_title_edit.text().strip() or "TAX INVOICE",
             "receipt_show_bill_title": "1" if self.show_bill_title_cb.isChecked() else "0",
             "receipt_paper_size": str(self.paper_size_combo.currentData() or "A5"),
+            "receipt_a5_on_a4": "1" if self.a5_on_a4_cb.isChecked() else "0",
             "receipt_default_printer": str(self.printer_combo.currentData() or ""),
             "receipt_terms": self.terms_edit.text().strip(),
             "receipt_footer": self.footer_edit.text().strip(),

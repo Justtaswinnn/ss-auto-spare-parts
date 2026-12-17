@@ -290,7 +290,8 @@ def test_main_window_includes_cloud_sync_tab_offscreen(tmp_path: Path) -> None:
     db = DatabaseManager(tmp_path / "ui_sync.db")
     win = MainWindow(db)
     try:
-        assert win.page_count == 7
+        assert win.page_count == 8
+        assert win.print_tab is not None
         assert win.sync_tab is not None
         assert win.top_sync_btn.text() == "Sync"
         assert win.sync_tab.auto_sync_cb.isChecked() is True

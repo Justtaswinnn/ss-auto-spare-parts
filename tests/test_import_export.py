@@ -74,12 +74,27 @@ def test_receipt_html_and_pdf(tmp_path: Path) -> None:
     assert pdf_path.exists()
     assert pdf_path.stat().st_size > 1000
 
-    # Verify PDF page geometry is A5 Portrait (~420 x 595 pt)
+    # Default settings (A5 with receipt_a5_on_a4=1) uses an A4 carrier sheet (~595 x 842 pt)
+    # so printing on A4 paper never stretches the A5 bill across the whole sheet
     pdf_doc = QPdfDocument()
     pdf_doc.load(str(pdf_path))
-    assert pdf_doc.pageCount() >= 1
-    page_pt = pdf_doc.pagePointSize(0)
-    assert page_pt.width() < page_pt.height()
-    assert 415 <= page_pt.width() <= 425
-    assert 590 <= page_pt.height() <= 600
-    pdf_doc.close()
+    try:
+        assert pdf_doc.pageCount() >= 1
+        page_pt = pdf_doc.pagePointSize(0)
+        assert page_pt.width() < page_pt.height()
+        assert 590 <= page_pt.width() <= 600
+        assert 836 <= page_pt.height() <= 848
+    finally:
+        pdf_doc.close()
+
+    # Cut-sheet A5 mode (receipt_a5_on_a4="0" / explicit paper_size="A5") produces ~420 x 595 pt
+    cut_a5_pdf = save_receipt_pdf(invoice, settings, tmp_path / "inv_cut_a5.pdf", paper_size="A5")
+    pdf_doc.load(str(cut_a5_pdf))
+    try:
+        assert pdf_doc.pageCount() >= 1
+        cut_pt = pdf_doc.pagePointSize(0)
+        assert cut_pt.width() < cut_pt.height()
+        assert 415 <= cut_pt.width() <= 425
+        assert 590 <= cut_pt.height() <= 600
+    finally:
+        pdf_doc.close()

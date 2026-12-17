@@ -34,6 +34,7 @@ from app.ui.billing_tab import BillingTab
 from app.ui.dashboard_tab import DashboardTab
 from app.ui.inventory_tab import InventoryTab
 from app.ui.part_dialog import PartDialog
+from app.ui.print_tab import PrintTab
 from app.ui.scan_tab import ScanTab
 from app.ui.settings_tab import SettingsTab
 from app.ui.sync_tab import SyncTab
@@ -125,15 +126,17 @@ class MainWindow(QMainWindow):
         self.inventory_tab = InventoryTab(self.db)
         self.scan_tab = ScanTab(self.db)
         self.billing_tab = BillingTab(self.db)
+        self.settings_tab = SettingsTab(self.db)
+        self.print_tab = PrintTab(self.db, known_printers=self.settings_tab.known_printers)
         self.sync_tab = SyncTab(self.db)
         self.updates_tab = UpdatesTab(self.db)
-        self.settings_tab = SettingsTab(self.db)
 
         nav_specs = [
             ("Dashboard", "Overview, low stock & daily profit", "dashboard", self.dashboard_tab),
             ("Parts Catalog", "Manage spare parts, racks & stock levels", "inventory", self.inventory_tab),
             ("Barcode Scanner", "USB Wedge, Serial COM & Camera scan", "scan", self.scan_tab),
             ("Billing && POS", "Scan to cart, receipts & recent invoices", "billing", self.billing_tab),
+            ("Print Center", "Per-PC printer setup, A5-on-A4 layout & reprints", "printer", self.print_tab),
             ("Cloud Sync", "Sync added parts, stock & sales across PCs", "sync", self.sync_tab),
             ("Updates", "Online & USB offline updates", "updates", self.updates_tab),
             ("Settings", "Store info, scanner defaults & security", "settings", self.settings_tab),
@@ -264,6 +267,7 @@ class MainWindow(QMainWindow):
         self.scan_tab.inventory_changed.connect(self._on_inventory_changed)
         self.billing_tab.inventory_changed.connect(self._on_inventory_changed)
         self.billing_tab.print_preferences_saved.connect(self._on_print_preferences_saved)
+        self.print_tab.print_settings_saved.connect(self._on_print_preferences_saved)
         self.scan_tab.send_to_bill_requested.connect(self._send_barcode_to_bill)
         self.scan_tab.send_part_to_bill_requested.connect(self._send_part_id_to_bill)
         self.settings_tab.settings_saved.connect(self._on_settings_saved)
@@ -414,6 +418,7 @@ class MainWindow(QMainWindow):
         self.inventory_tab.apply_theme(theme)
         self.billing_tab.apply_theme(theme)
         self.scan_tab.apply_theme(theme)
+        self.print_tab.apply_theme(theme)
         self.settings_tab.apply_theme(theme)
 
     def _refresh_scanner_pill(self) -> None:
@@ -444,6 +449,7 @@ class MainWindow(QMainWindow):
         self.inventory_tab.refresh()
         self.scan_tab.refresh_current_part()
         self.billing_tab.sync_cart_with_db()
+        self.print_tab.refresh_invoices()
         self._refresh_nav_badges()
         self.sync_tab.refresh_local_summary()
         self.sync_tab.schedule_debounced_push()
@@ -456,6 +462,9 @@ class MainWindow(QMainWindow):
         self.billing_tab._refresh_cart_table()
         self.billing_tab.refresh_invoices()
         self.settings_tab.load_settings(refresh_hardware=False)
+        if not self.print_tab.has_unsaved_changes():
+            self.print_tab.load_settings(refresh_hardware=False)
+        self.print_tab.refresh_invoices()
         self.sync_tab.load_settings()
         self.updates_tab.load_settings()
         self.scan_tab.refresh_devices(refresh_ports=False)
@@ -463,7 +472,12 @@ class MainWindow(QMainWindow):
         self.sync_tab.schedule_debounced_push()
 
     def _on_print_preferences_saved(self) -> None:
-        self.settings_tab.load_settings(refresh_hardware=False)
+        if not self.settings_tab.has_unsaved_changes():
+            self.settings_tab.load_settings(refresh_hardware=False)
+        if not self.print_tab.has_unsaved_changes():
+            self.print_tab.load_settings(refresh_hardware=False)
+        self.billing_tab.refresh_invoices()
+        self.print_tab.refresh_invoices()
         self.sync_tab.schedule_debounced_push()
 
     def _on_top_sync_clicked(self) -> None:
@@ -485,8 +499,11 @@ class MainWindow(QMainWindow):
         self.billing_tab.sync_cart_with_db()
         self._refresh_nav_badges()
         self.billing_tab.refresh_invoices()
+        self.print_tab.refresh_invoices()
         if not self.settings_tab.has_unsaved_changes():
             self.settings_tab.load_settings(refresh_hardware=False)
+        if not self.print_tab.has_unsaved_changes():
+            self.print_tab.load_settings(refresh_hardware=False)
         if not (self.updates_tab.url_edit.hasFocus() or self.updates_tab.token_edit.hasFocus()):
             self.updates_tab.load_settings()
         if not (self.serial_worker and self.serial_worker.isRunning()):
@@ -657,5 +674,6 @@ class MainWindow(QMainWindow):
         self.stop_camera_scanner()
         self.updates_tab.shutdown()
         self.sync_tab.shutdown()
+        self.print_tab._clear_preview()
         self._nav_icon_cache.clear()
         super().closeEvent(event)

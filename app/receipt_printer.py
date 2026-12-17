@@ -47,7 +47,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.config import EXPORTS_DIR
-from app.models import Invoice
+from app.models import Invoice, InvoiceItem
 
 # Logical width kept for backward compatibility with _paint_document_a5
 _A5_LOGICAL_WIDTH = 500.0
@@ -131,6 +131,7 @@ class ReceiptOptions:
     show_bill_title: bool = True
     show_actual_amount: bool = True
     show_terms: bool = True
+    a5_on_a4: bool = False
 
     @classmethod
     def from_settings(cls, settings: dict[str, str]) -> ReceiptOptions:
@@ -139,18 +140,25 @@ class ReceiptOptions:
         title = (settings.get("receipt_bill_title") or "TAX INVOICE").strip() or "TAX INVOICE"
         show_bill_title = str(settings.get("receipt_show_bill_title", "1")).strip() != "0"
         show_actual = str(settings.get("receipt_show_actual_amount", "1")).strip() != "0"
+        a5_on_a4 = str(settings.get("receipt_a5_on_a4", "1")).strip() != "0"
         return cls(
             paper_size=paper,
             bill_title=title,
             show_bill_title=show_bill_title,
             show_actual_amount=show_actual,
             show_terms=True,
+            a5_on_a4=a5_on_a4,
         )
 
 
 def get_paper_format(paper_size: str) -> PaperFormat:
     """Return a validated PaperFormat configuration (defaults to A5)."""
     return PAPER_FORMATS.get((paper_size or "A5").strip().upper(), PAPER_FORMATS["A5"])
+
+
+def _is_a5_on_a4(options: ReceiptOptions) -> bool:
+    """Return True when an A5 bill should be placed at true A5 size onto an A4 sheet."""
+    return get_paper_format(options.paper_size).key == "A5" and bool(options.a5_on_a4)
 
 
 def _build_page_layout(
@@ -171,14 +179,48 @@ def _build_page_layout(
     )
 
 
+def _build_sheet_page_layout(
+    fmt: PaperFormat,
+    options: ReceiptOptions,
+    custom_height_mm: float | None = None,
+) -> QPageLayout:
+    """Build physical output QPageLayout (using A4 carrier sheet when a5_on_a4 is active)."""
+    if fmt.key == "A5" and options.a5_on_a4:
+        m = fmt.margin_mm
+        return QPageLayout(
+            QPageSize(QPageSize.PageSizeId.A4),
+            QPageLayout.Orientation.Portrait,
+            QMarginsF(m, m, m, m),
+            QPageLayout.Unit.Millimeter,
+        )
+    return _build_page_layout(fmt, custom_height_mm=custom_height_mm)
+
+
 def configure_printer_for_format(
     printer: QPrinter,
     paper_size: str = "A5",
     custom_height_mm: float | None = None,
+    a5_on_a4: bool = False,
 ) -> QPrinter:
     """Configure a QPrinter's page layout for the selected bill paper format."""
     fmt = get_paper_format(paper_size)
-    printer.setPageLayout(_build_page_layout(fmt, custom_height_mm=custom_height_mm))
+    if fmt.key == "A5" and a5_on_a4:
+        m = fmt.margin_mm
+        layout = QPageLayout(
+            QPageSize(QPageSize.PageSizeId.A4),
+            QPageLayout.Orientation.Portrait,
+            QMarginsF(m, m, m, m),
+            QPageLayout.Unit.Millimeter,
+        )
+    else:
+        layout = _build_page_layout(fmt, custom_height_mm=custom_height_mm)
+    if not printer.setPageLayout(layout):
+        printer.setPageSize(layout.pageSize())
+        printer.setPageOrientation(layout.orientation())
+        printer.setPageMargins(
+            layout.margins(QPageLayout.Unit.Millimeter),
+            QPageLayout.Unit.Millimeter,
+        )
     return printer
 
 
@@ -484,7 +526,7 @@ def _build_standard_pages(
     f_cont_hdr = _make_font(9.5 * s, bold=True)
 
     pb = _PageBuilder(logical_w, logical_h, unbounded_height=False)
-    footer_reserve = 26.0 * s
+    footer_reserve = 22.0 * s
 
     def emit_header() -> None:
         pb.advance(2.0 * s)
@@ -908,9 +950,11 @@ def _build_standard_pages(
     right_content_h = 8.0 * s + len(summary_rows) * row_line_h + grand_band_h
     summary_box_h = max(left_content_h, right_content_h)
 
-    total_tail_h = summary_box_h + 8.0 * s
+    _, thank_h = _measure_text(footer_msg, f_small, logical_w - 75.0 * s)
+    thank_block_h = 4.0 * s + max(16.0 * s, thank_h) + 4.0 * s
+    total_tail_h = summary_box_h + 6.0 * s + thank_block_h
 
-    if pb.needs_break(total_tail_h, bottom_reserve=footer_reserve):
+    if pb.needs_break(total_tail_h, bottom_reserve=4.0 * s):
         pb.new_page()
         emit_continuation_banner()
 
@@ -982,37 +1026,78 @@ def _build_standard_pages(
         _draw_text(p, QRectF(rx + rw * 0.50, gy, rw * 0.50, grand_band_h), _format_money(invoice.grand_total, currency), f_grand, _INK_DARK, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, wrap=False)
 
     pb.add_op(draw_summary_boxes)
-    pb.advance(summary_box_h + 8.0 * s)
+    pb.advance(summary_box_h + 6.0 * s)
 
-    # Add page footer (dashed rule + thank-you message + Page X of Y) to every page
-    footer_y = logical_h - footer_reserve + 4.0 * s
-    for page_ops in pb.pages:
-        def draw_footer(p: QPainter, page_num: int, total_pages: int, fy: float = footer_y) -> None:
-            p.save()
-            dash_pen = QPen(_BORDER, 1.0, Qt.PenStyle.DashLine)
-            p.setPen(dash_pen)
-            p.drawLine(QPointF(0.0, fy), QPointF(logical_w, fy))
-            p.restore()
-            _draw_text(
-                p,
-                QRectF(0.0, fy + 4.0 * s, logical_w - 60.0 * s, 16.0 * s),
-                footer_msg,
-                f_small,
-                _INK_MUTED,
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                wrap=False,
-            )
-            _draw_text(
-                p,
-                QRectF(logical_w - 70.0 * s, fy + 4.0 * s, 70.0 * s, 16.0 * s),
-                f"Page {page_num} of {total_pages}",
-                f_small,
-                _INK_FAINT,
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                wrap=False,
-            )
+    # Thank-you footer placed directly below the summary boxes on the final page
+    y_thank = pb.y
 
-        page_ops.append(draw_footer)
+    def draw_thank_footer(
+        p: QPainter,
+        page_num: int,
+        total_pages: int,
+        fy: float = y_thank,
+        th: float = thank_h,
+    ) -> None:
+        p.save()
+        dash_pen = QPen(_BORDER, 1.0, Qt.PenStyle.DashLine)
+        p.setPen(dash_pen)
+        p.drawLine(QPointF(0.0, fy), QPointF(logical_w, fy))
+        p.restore()
+        _draw_text(
+            p,
+            QRectF(0.0, fy + 4.0 * s, logical_w - 75.0 * s, max(16.0 * s, th) + 2.0),
+            footer_msg,
+            f_small,
+            _INK_MUTED,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
+        )
+        _draw_text(
+            p,
+            QRectF(logical_w - 72.0 * s, fy + 4.0 * s, 72.0 * s, 16.0 * s),
+            f"Page {page_num} of {total_pages}",
+            f_small,
+            _INK_FAINT,
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop,
+            wrap=False,
+        )
+
+    pb.add_op(draw_thank_footer)
+    pb.advance(thank_block_h)
+
+    # Earlier continuation pages still keep a subtle bottom rule + page number
+    if len(pb.pages) > 1:
+        cont_footer_y = logical_h - footer_reserve + 4.0 * s
+        for page_ops in pb.pages[:-1]:
+            def draw_cont_footer(
+                p: QPainter,
+                page_num: int,
+                total_pages: int,
+                fy: float = cont_footer_y,
+            ) -> None:
+                p.save()
+                p.setPen(QPen(_BORDER, 1.0, Qt.PenStyle.DashLine))
+                p.drawLine(QPointF(0.0, fy), QPointF(logical_w, fy))
+                p.restore()
+                _draw_text(
+                    p,
+                    QRectF(0.0, fy + 4.0 * s, logical_w - 75.0 * s, 16.0 * s),
+                    "Continued on next page...",
+                    f_small,
+                    _INK_FAINT,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    wrap=False,
+                )
+                _draw_text(
+                    p,
+                    QRectF(logical_w - 72.0 * s, fy + 4.0 * s, 72.0 * s, 16.0 * s),
+                    f"Page {page_num} of {total_pages}",
+                    f_small,
+                    _INK_FAINT,
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                    wrap=False,
+                )
+
+            page_ops.append(draw_cont_footer)
 
     return pb
 
@@ -1292,6 +1377,46 @@ def _plan_receipt_pages(
     return _build_standard_pages(invoice, settings, options, logical_w, logical_h)
 
 
+def _device_is_larger_than_a5(device: QPaintDevice, fmt: PaperFormat) -> bool:
+    """Return True when an A5 bill is being painted onto a physically wider & taller sheet (e.g. A4)."""
+    if fmt.key != "A5":
+        return False
+    if isinstance(device, (QPdfWriter, QPrinter)):
+        raw_res = int(device.resolution())
+        raw_log = int(device.logicalDpiX()) if hasattr(device, "logicalDpiX") else 0
+        dpi = raw_res if raw_res > 0 else (raw_log if raw_log > 0 else 72)
+        rect = device.pageLayout().paintRectPixels(dpi)
+        avail_w = float(rect.width()) if rect.width() > 0 else float(device.width())
+        avail_h = float(rect.height()) if rect.height() > 0 else float(device.height())
+        if isinstance(device, QPrinter) and device.paintingActive():
+            if device.width() > 0:
+                avail_w = min(avail_w, float(device.width())) if avail_w > 0 else float(device.width())
+            if device.height() > 0:
+                avail_h = min(avail_h, float(device.height())) if avail_h > 0 else float(device.height())
+        desired_w_px = (fmt.printable_width_mm / 25.4) * dpi
+        desired_h_px = (fmt.printable_height_mm / 25.4) * dpi
+        return avail_w > desired_w_px * 1.04 and avail_h > desired_h_px * 1.04
+    return False
+
+
+def _draw_a5_cut_guides(
+    painter: QPainter,
+    fmt: PaperFormat,
+    logical_w: float,
+    logical_h: float,
+) -> None:
+    """Draw faint dashed A5 (148 x 210 mm) cut-boundary lines when placing A5 on an A4 sheet."""
+    mm_to_logical = logical_w / fmt.printable_width_mm
+    margin_l = fmt.margin_mm * mm_to_logical
+    cut_x = logical_w + margin_l
+    cut_y = logical_h + margin_l
+    painter.save()
+    painter.setPen(QPen(QColor("#B0B8C4"), 0.85, Qt.PenStyle.DashLine))
+    painter.drawLine(QPointF(cut_x, 0.0), QPointF(cut_x, cut_y))
+    painter.drawLine(QPointF(0.0, cut_y), QPointF(cut_x, cut_y))
+    painter.restore()
+
+
 def _compute_device_draw_box(
     device: QPaintDevice,
     fmt: PaperFormat,
@@ -1299,24 +1424,33 @@ def _compute_device_draw_box(
     """
     Return (scale, logical_w, logical_h) tailored to a QPdfWriter or QPrinter.
 
-    Preserves physical A5 / 80mm width even if a printer driver insists on A4 paper.
+    Preserves physical A5 / 80mm width & height even on A4 or Letter paper.
     """
     if isinstance(device, (QPdfWriter, QPrinter)):
-        dpi = max(72, int(device.resolution()))
+        raw_res = int(device.resolution())
+        raw_log = int(device.logicalDpiX()) if hasattr(device, "logicalDpiX") else 0
+        dpi = raw_res if raw_res > 0 else (raw_log if raw_log > 0 else 72)
         rect = device.pageLayout().paintRectPixels(dpi)
         avail_w = float(rect.width())
         avail_h = float(rect.height())
         if avail_w <= 0 or avail_h <= 0:
             avail_w = float(device.width())
             avail_h = float(device.height())
+        elif isinstance(device, QPrinter) and device.paintingActive():
+            if device.width() > 0:
+                avail_w = min(avail_w, float(device.width()))
+            if device.height() > 0:
+                avail_h = min(avail_h, float(device.height()))
         desired_w_px = (fmt.printable_width_mm / 25.4) * dpi
         desired_h_px = (fmt.printable_height_mm / 25.4) * dpi
-        if fmt.key in ("A5", "THERMAL_80") and avail_w > desired_w_px * 1.15:
+        if fmt.key in ("A5", "THERMAL_80") and avail_w > desired_w_px * 1.04:
             target_w = desired_w_px
             target_h = min(avail_h, desired_h_px) if fmt.key == "A5" else avail_h
         else:
             target_w = avail_w
             target_h = avail_h
+            if fmt.key == "A5" and avail_h > desired_h_px * 1.04:
+                target_h = desired_h_px
     else:
         target_w = float(device.width())
         target_h = float(device.height())
@@ -1331,10 +1465,12 @@ def paint_receipt_to_device(
     invoice: Invoice,
     settings: dict[str, str],
     options: ReceiptOptions | None = None,
+    preserve_printer_layout: bool = False,
 ) -> int:
     """Paint the full multi-page bill vectorially onto any QPdfWriter or QPrinter."""
     opts = options or ReceiptOptions.from_settings(settings)
     fmt = get_paper_format(opts.paper_size)
+    use_a5_on_a4 = _is_a5_on_a4(opts)
 
     if isinstance(device, QPdfWriter):
         device.setResolution(300)
@@ -1343,9 +1479,44 @@ def paint_receipt_to_device(
             needed_mm = (probe.max_y_used / fmt.logical_width) * fmt.printable_width_mm + 2.0 * fmt.margin_mm + 4.0
             device.setPageLayout(_build_page_layout(fmt, custom_height_mm=max(90.0, needed_mm)))
         else:
-            device.setPageLayout(_build_page_layout(fmt))
-    elif isinstance(device, QPrinter):
-        configure_printer_for_format(device, fmt.key)
+            device.setPageLayout(_build_sheet_page_layout(fmt, opts))
+    elif isinstance(device, QPrinter) and not preserve_printer_layout:
+        configure_printer_for_format(device, fmt.key, a5_on_a4=use_a5_on_a4)
+
+    if isinstance(device, QPrinter):
+        # Begin QPainter on QPrinter first so live Win32 DC DPI & pageLayout metrics are initialized.
+        painter = QPainter()
+        if not painter.begin(device):
+            raise RuntimeError("Could not start painting onto the selected print/PDF device.")
+        try:
+            scale, logical_w, logical_h = _compute_device_draw_box(device, fmt)
+            if scale <= 0:
+                return 0
+            pb = _plan_receipt_pages(
+                invoice,
+                settings,
+                opts,
+                logical_w,
+                logical_h,
+                continuous_thermal=False,
+            )
+            total_pages = len(pb.pages)
+            draw_cut_guides = use_a5_on_a4 or _device_is_larger_than_a5(device, fmt)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+            for page_idx, ops in enumerate(pb.pages):
+                if page_idx > 0:
+                    device.newPage()
+                painter.save()
+                painter.scale(scale, scale)
+                for op in ops:
+                    op(painter, page_idx + 1, total_pages)
+                if draw_cut_guides:
+                    _draw_a5_cut_guides(painter, fmt, logical_w, logical_h)
+                painter.restore()
+            return total_pages
+        finally:
+            painter.end()
 
     scale, logical_w, logical_h = _compute_device_draw_box(device, fmt)
     if scale <= 0:
@@ -1360,6 +1531,7 @@ def paint_receipt_to_device(
         continuous_thermal=(fmt.key == "THERMAL_80" and isinstance(device, QPdfWriter)),
     )
     total_pages = len(pb.pages)
+    draw_cut_guides = use_a5_on_a4 or _device_is_larger_than_a5(device, fmt)
 
     painter = QPainter()
     if not painter.begin(device):
@@ -1368,15 +1540,14 @@ def paint_receipt_to_device(
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         for page_idx, ops in enumerate(pb.pages):
-            if page_idx > 0:
-                if isinstance(device, QPdfWriter):
-                    device.newPage()
-                elif isinstance(device, QPrinter):
-                    device.newPage()
+            if page_idx > 0 and isinstance(device, QPdfWriter):
+                device.newPage()
             painter.save()
             painter.scale(scale, scale)
             for op in ops:
                 op(painter, page_idx + 1, total_pages)
+            if draw_cut_guides:
+                _draw_a5_cut_guides(painter, fmt, logical_w, logical_h)
             painter.restore()
     finally:
         painter.end()
@@ -1396,6 +1567,7 @@ def render_receipt_preview_images(
     """
     opts = options or ReceiptOptions.from_settings(settings)
     fmt = get_paper_format(opts.paper_size)
+    use_a5_on_a4 = _is_a5_on_a4(opts)
     px_per_mm = dpi / 25.4
     margin_px = fmt.margin_mm * px_per_mm
 
@@ -1404,13 +1576,20 @@ def render_receipt_preview_images(
         content_mm = max(70.0, (probe.max_y_used / fmt.logical_width) * fmt.printable_width_mm + 4.0)
         page_w_px = int(round(fmt.width_mm * px_per_mm))
         page_h_px = int(round((content_mm + 2.0 * fmt.margin_mm) * px_per_mm))
+        usable_w_px = max(10.0, page_w_px - 2.0 * margin_px)
         logical_h = probe.max_y_used + 10.0
+    elif use_a5_on_a4:
+        a4_fmt = PAPER_FORMATS["A4"]
+        page_w_px = int(round(a4_fmt.width_mm * px_per_mm))
+        page_h_px = int(round(a4_fmt.height_mm * px_per_mm))
+        usable_w_px = fmt.printable_width_mm * px_per_mm
+        logical_h = fmt.default_logical_height
     else:
         page_w_px = int(round(fmt.width_mm * px_per_mm))
         page_h_px = int(round(fmt.height_mm * px_per_mm))
+        usable_w_px = max(10.0, page_w_px - 2.0 * margin_px)
         logical_h = fmt.default_logical_height
 
-    usable_w_px = max(10.0, page_w_px - 2.0 * margin_px)
     scale = usable_w_px / fmt.logical_width
     pb = _plan_receipt_pages(
         invoice,
@@ -1434,6 +1613,8 @@ def render_receipt_preview_images(
             painter.scale(scale, scale)
             for op in ops:
                 op(painter, page_idx + 1, total_pages)
+            if use_a5_on_a4:
+                _draw_a5_cut_guides(painter, fmt, fmt.logical_width, logical_h)
         finally:
             painter.end()
         images.append(img)
@@ -1685,12 +1866,14 @@ def save_receipt_pdf(
     path.parent.mkdir(parents=True, exist_ok=True)
     opts = options or ReceiptOptions.from_settings(settings)
     if paper_size:
+        key = get_paper_format(paper_size).key
         opts = ReceiptOptions(
-            paper_size=get_paper_format(paper_size).key,
+            paper_size=key,
             bill_title=opts.bill_title,
             show_bill_title=opts.show_bill_title,
             show_actual_amount=opts.show_actual_amount,
             show_terms=opts.show_terms,
+            a5_on_a4=(opts.a5_on_a4 if (options is not None and key == "A5") else False),
         )
     writer = QPdfWriter(str(path))
     writer.setTitle(f"Invoice {invoice.invoice_number}")
@@ -1711,6 +1894,103 @@ def print_receipt_to_printer(
     printer.setDocName(f"Invoice {invoice.invoice_number}")
     printer.setCopyCount(max(1, int(copies)))
     return paint_receipt_to_device(printer, invoice, settings, opts)
+
+
+def resolve_target_printer(preferred_name: str = "") -> QPrinterInfo | None:
+    """Resolve an available Windows printer matching preferred_name, system default, or first available."""
+    printers = list(QPrinterInfo.availablePrinters())
+    if not printers:
+        return None
+    wanted = (preferred_name or "").strip()
+    if wanted:
+        for info in printers:
+            if info.printerName() == wanted:
+                return info
+    default_name = QPrinterInfo.defaultPrinterName()
+    if default_name:
+        for info in printers:
+            if info.printerName() == default_name:
+                return info
+    return printers[0]
+
+
+def direct_print_invoice(
+    invoice: Invoice,
+    settings: dict[str, str],
+    printer_name: str = "",
+    options: ReceiptOptions | None = None,
+    copies: int | None = None,
+) -> tuple[str, int]:
+    """Print an invoice directly to a local Windows printer and return (printer_name, pages)."""
+    chosen_name = (printer_name or settings.get("receipt_default_printer") or "").strip()
+    info = resolve_target_printer(chosen_name)
+    if info is None:
+        raise RuntimeError(
+            "No Windows printer is available on this PC. Use 'Save PDF...' or 'Open PDF' instead."
+        )
+    printer = QPrinter(info, QPrinter.PrinterMode.HighResolution)
+    if not printer.isValid():
+        raise RuntimeError(f"Printer '{info.printerName()}' is not ready.")
+    opts = options or ReceiptOptions.from_settings(settings)
+    copy_count = copies if copies is not None else int(settings.get("receipt_default_copies", "1") or 1)
+    copy_count = max(1, min(20, int(copy_count)))
+    pages = print_receipt_to_printer(printer, invoice, settings, opts, copies=copy_count)
+    return info.printerName(), pages
+
+
+def create_sample_test_invoice(settings: dict[str, str] | None = None) -> Invoice:
+    """Build a realistic sample spare-parts invoice for Print Center live preview & test prints."""
+    cfg = settings or {}
+    try:
+        tax_pct = max(0.0, float(cfg.get("tax_percent", "18.0") or 18.0))
+    except (TypeError, ValueError):
+        tax_pct = 18.0
+    items = [
+        InvoiceItem(
+            id=1,
+            invoice_id=1,
+            part_id=1,
+            barcode="SP-1001",
+            part_number="OF-220",
+            part_name="Engine Oil Filter",
+            quantity=1,
+            unit_price=360.0,
+            discount_percent=0.0,
+            line_total=360.0,
+            mrp=430.0,
+        ),
+        InvoiceItem(
+            id=2,
+            invoice_id=1,
+            part_id=2,
+            barcode="SP-2040",
+            part_number="BP-88",
+            part_name="Front Brake Pad Set",
+            quantity=1,
+            unit_price=590.0,
+            discount_percent=0.0,
+            line_total=590.0,
+            mrp=680.0,
+        ),
+    ]
+    subtotal = 950.0
+    tax_amt = round(subtotal * (tax_pct / 100.0), 2)
+    return Invoice(
+        id=0,
+        invoice_number="TEST-0001",
+        customer_name="Test Print Customer",
+        customer_phone="9876543210",
+        vehicle_info="Sample Vehicle",
+        subtotal=subtotal,
+        discount_amount=0.0,
+        tax_percent=tax_pct,
+        tax_amount=tax_amt,
+        grand_total=round(subtotal + tax_amt, 2),
+        payment_method="Cash",
+        notes="Sample bill to verify A5 sizing on A4 paper and footer placement.",
+        created_at="Test Print",
+        items=items,
+    )
 
 
 class ReceiptPreviewDialog(QDialog):
@@ -1787,7 +2067,11 @@ class ReceiptPreviewDialog(QDialog):
         row1.addWidget(QLabel("Copies:"))
         self.copies_spin = QSpinBox()
         self.copies_spin.setRange(1, 20)
-        self.copies_spin.setValue(1)
+        try:
+            default_copies = int(self.settings.get("receipt_default_copies", "1") or 1)
+        except (TypeError, ValueError):
+            default_copies = 1
+        self.copies_spin.setValue(max(1, min(20, default_copies)))
         self.copies_spin.setFixedWidth(64)
         row1.addWidget(self.copies_spin)
 
@@ -1842,6 +2126,16 @@ class ReceiptPreviewDialog(QDialog):
         self.show_actual_cb.setChecked(self.options.show_actual_amount)
         self.show_actual_cb.toggled.connect(self._on_option_changed)
         row2.addWidget(self.show_actual_cb)
+
+        self.a5_on_a4_cb = QCheckBox("Keep A5 size on A4 sheet")
+        self.a5_on_a4_cb.setToolTip(
+            "When printing on A4 paper, places the A5 bill (148 x 210 mm) in the top-left of an A4 sheet "
+            "instead of stretching across the whole paper. Uncheck only when loading cut A5 sheets."
+        )
+        self.a5_on_a4_cb.setChecked(self.options.a5_on_a4)
+        self.a5_on_a4_cb.setEnabled(self.options.paper_size == "A5")
+        self.a5_on_a4_cb.toggled.connect(self._on_option_changed)
+        row2.addWidget(self.a5_on_a4_cb)
 
         row2.addStretch()
 
@@ -1910,8 +2204,9 @@ class ReceiptPreviewDialog(QDialog):
             label = f"{name} (Default)" if name == default_name else name
             self.printer_combo.addItem(label, name)
 
-        target_name = saved_name or default_name
-        idx = self.printer_combo.findData(target_name)
+        idx = self.printer_combo.findData(saved_name) if saved_name else -1
+        if idx < 0 and default_name:
+            idx = self.printer_combo.findData(default_name)
         if idx >= 0:
             self.printer_combo.setCurrentIndex(idx)
 
@@ -1924,10 +2219,12 @@ class ReceiptPreviewDialog(QDialog):
             show_bill_title=self.show_title_cb.isChecked(),
             show_actual_amount=self.show_actual_cb.isChecked(),
             show_terms=True,
+            a5_on_a4=self.a5_on_a4_cb.isChecked(),
         )
 
     def _on_option_changed(self) -> None:
         self.title_combo.setEnabled(self.show_title_cb.isChecked())
+        self.a5_on_a4_cb.setEnabled(str(self.paper_combo.currentData() or "A5") == "A5")
         self.options = self._current_options()
         self._render_preview()
 
@@ -1985,6 +2282,14 @@ class ReceiptPreviewDialog(QDialog):
         if self._fit_width:
             self._apply_zoom_to_labels()
 
+    def closeEvent(self, event) -> None:
+        for lbl in self._page_labels:
+            lbl.clear()
+        self._page_labels.clear()
+        self._page_images.clear()
+        self._printers.clear()
+        super().closeEvent(event)
+
     def _set_fit_width(self) -> None:
         self._fit_width = True
         self._apply_zoom_to_labels()
@@ -2004,10 +2309,12 @@ class ReceiptPreviewDialog(QDialog):
             return
         updates = {
             "receipt_paper_size": self.options.paper_size,
+            "receipt_a5_on_a4": "1" if self.options.a5_on_a4 else "0",
             "receipt_bill_title": self.options.bill_title,
             "receipt_show_bill_title": "1" if self.options.show_bill_title else "0",
             "receipt_show_actual_amount": "1" if self.options.show_actual_amount else "0",
             "receipt_default_printer": str(self.printer_combo.currentData() or ""),
+            "receipt_default_copies": str(self.copies_spin.value()),
         }
         self.on_preferences_changed(updates)
 
@@ -2076,7 +2383,11 @@ class ReceiptPreviewDialog(QDialog):
                 if info is not None
                 else QPrinter(QPrinter.PrinterMode.HighResolution)
             )
-            configure_printer_for_format(printer, self.options.paper_size)
+            configure_printer_for_format(
+                printer,
+                self.options.paper_size,
+                a5_on_a4=_is_a5_on_a4(self.options),
+            )
             printer.setCopyCount(self.copies_spin.value())
         except Exception as exc:
             QApplication.restoreOverrideCursor()
@@ -2088,7 +2399,13 @@ class ReceiptPreviewDialog(QDialog):
         dlg.setWindowTitle(f"Print Invoice - {self.invoice.invoice_number}")
         if dlg.exec() == QDialog.DialogCode.Accepted:
             try:
-                pages = paint_receipt_to_device(printer, self.invoice, self.settings, self.options)
+                pages = paint_receipt_to_device(
+                    printer,
+                    self.invoice,
+                    self.settings,
+                    self.options,
+                    preserve_printer_layout=True,
+                )
                 self.status_lbl.setText(
                     f"Printed {pages} page(s) via {printer.printerName() or 'selected printer'}."
                 )
@@ -2158,4 +2475,7 @@ def show_receipt_preview(
         parent=parent,
         on_preferences_changed=on_preferences_changed,
     )
-    dialog.exec()
+    try:
+        dialog.exec()
+    finally:
+        dialog.deleteLater()

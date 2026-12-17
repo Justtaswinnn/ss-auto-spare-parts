@@ -4,10 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from PySide6.QtCore import QMarginsF
+from PySide6.QtGui import QImage, QPageLayout, QPageSize, QPainter
 from PySide6.QtPdf import QPdfDocument
+from PySide6.QtPrintSupport import QPrinter, QPrinterInfo
 from PySide6.QtWidgets import QApplication, QMessageBox
 import pytest
 
+from app.config import SYNCABLE_SETTINGS_KEYS
 from app.database import DatabaseManager
 from app.models import CartItem, Part
 from app.receipt_printer import (
@@ -16,12 +20,17 @@ from app.receipt_printer import (
     _compute_discount_and_savings,
     amount_to_words,
     build_receipt_html,
+    create_sample_test_invoice,
+    direct_print_invoice,
+    paint_receipt_to_device,
     render_receipt_preview_images,
     save_receipt_pdf,
 )
 from app.ui.billing_tab import BillingTab
 from app.ui.inventory_tab import InventoryTab
+from app.ui.main_window import MainWindow
 from app.ui.part_dialog import PartDialog
+from app.ui.print_tab import PrintTab
 from app.ui.settings_tab import SettingsTab
 
 
@@ -519,3 +528,298 @@ def test_you_saved_section_across_discounts_and_formats(tmp_path: Path) -> None:
     assert zero_saved == 0.0
     html_zero = build_receipt_html(inv_no_disc, settings)
     assert "You Saved:" not in html_zero
+
+
+def _find_ink_bounds(img: QImage, dark_only: bool = False) -> tuple[int, int, int, int]:
+    """Return (min_x, min_y, max_x, max_y) of painted pixels in a rendered page QImage."""
+    w, h = img.width(), img.height()
+    min_x, min_y = w, h
+    max_x, max_y = -1, -1
+    thresh = 120 if dark_only else 245
+    for y in range(0, h, 2):
+        for x in range(0, w, 2):
+            c = img.pixelColor(x, y)
+            if c.alpha() > 10 and (c.red() < thresh or c.green() < thresh or c.blue() < thresh):
+                if x < min_x:
+                    min_x = x
+                if x > max_x:
+                    max_x = x
+                if y < min_y:
+                    min_y = y
+                if y > max_y:
+                    max_y = y
+    return min_x, min_y, max_x, max_y
+
+
+def test_a5_on_a4_keeps_a5_bounds_and_thank_you_directly_below_boxes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    db = DatabaseManager(tmp_path / "a5_on_a4.db")
+    pid = db.add_part(
+        Part(
+            barcode="A5A4-1",
+            part_number="PN-A5",
+            name="Oil Filter Element",
+            cost_price=120.0,
+            mrp=250.0,
+            selling_price=200.0,
+            quantity=10,
+        )
+    )
+    inv = db.create_invoice(
+        [
+            CartItem(
+                part_id=pid,
+                barcode="A5A4-1",
+                part_number="PN-A5",
+                name="Oil Filter Element",
+                unit_price=200.0,
+                quantity=2,
+                max_available=10,
+                cost_price=120.0,
+                mrp=250.0,
+            )
+        ],
+        customer_name="Walk-in Customer",
+        tax_percent=18.0,
+    )
+    settings = db.get_settings()
+    assert settings.get("receipt_paper_size") == "A5"
+    assert settings.get("receipt_a5_on_a4") == "1"
+
+    # Default settings with A5 + receipt_a5_on_a4=1 outputs an A4 sheet (595 x 842 pt)
+    # where the bill content strictly stays within top-left A5 (148 x 210 mm), leaving
+    # the right strip (>152 mm) and bottom strip (>214 mm) completely blank.
+    a4_carrier_pdf = save_receipt_pdf(inv, settings, tmp_path / "bill_default_a5_on_a4.pdf")
+    pdf_doc = QPdfDocument()
+    pdf_doc.load(str(a4_carrier_pdf))
+    assert pdf_doc.pageCount() == 1
+    pt_size = pdf_doc.pagePointSize(0)
+    assert 590 <= pt_size.width() <= 600
+    assert 836 <= pt_size.height() <= 848
+    rendered_pdf_img = pdf_doc.render(0, pt_size.toSize() * 2)
+    pdf_doc.close()
+
+    _min_x, _min_y, max_x, max_y = _find_ink_bounds(rendered_pdf_img)
+    _d0, _d1, dark_max_x, dark_max_y = _find_ink_bounds(rendered_pdf_img, dark_only=True)
+    px_per_mm_pdf = rendered_pdf_img.width() / 210.0
+    assert max_x <= int(round(152.0 * px_per_mm_pdf))
+    assert max_y <= int(round(214.0 * px_per_mm_pdf))
+    assert dark_max_x <= int(round(145.0 * px_per_mm_pdf))
+    # Short 1-item bill + thank-you footer just below the boxes ends well above the A5 bottom (210 mm)
+    assert dark_max_y <= int(round(155.0 * px_per_mm_pdf))
+
+    # Even in cut-sheet A5 preview (a5_on_a4=False), thank-you footer sits just below the summary boxes
+    # instead of pinned at the bottom margin (203 mm)
+    a5_imgs = render_receipt_preview_images(
+        inv,
+        settings,
+        options=ReceiptOptions(paper_size="A5", a5_on_a4=False),
+        dpi=150,
+    )
+    assert len(a5_imgs) == 1
+    _ax0, _ay0, _ax1, a5_max_y = _find_ink_bounds(a5_imgs[0])
+    a5_px_per_mm = a5_imgs[0].width() / 148.0
+    assert a5_max_y <= int(round(155.0 * a5_px_per_mm))
+
+    # Rendering via QPrinter locked to A4 with preserve_printer_layout=True never stretches A5 to full A4
+    a4_printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+    forced_a4_pdf = tmp_path / "forced_a4_printer.pdf"
+    a4_printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
+    a4_printer.setOutputFileName(str(forced_a4_pdf))
+    a4_printer.setPageLayout(
+        QPageLayout(
+            QPageSize(QPageSize.PageSizeId.A4),
+            QPageLayout.Orientation.Portrait,
+            QMarginsF(10, 10, 10, 10),
+            QPageLayout.Unit.Millimeter,
+        )
+    )
+    pages_printed = paint_receipt_to_device(
+        a4_printer,
+        inv,
+        settings,
+        options=ReceiptOptions(paper_size="A5", a5_on_a4=False),
+        preserve_printer_layout=True,
+    )
+    assert pages_printed == 1
+    pdf_doc.load(str(forced_a4_pdf))
+    assert pdf_doc.pageCount() == 1
+    p_size = pdf_doc.pagePointSize(0)
+    assert 590 <= p_size.width() <= 600
+    printer_img = pdf_doc.render(0, p_size.toSize() * 2)
+    pdf_doc.close()
+    _px0, _py0, p_max_x, p_max_y = _find_ink_bounds(printer_img)
+    _dp0, _dp1, dp_max_x, dp_max_y = _find_ink_bounds(printer_img, dark_only=True)
+    px_per_mm_pr = printer_img.width() / 210.0
+    assert p_max_x <= int(round(155.0 * px_per_mm_pr))
+    assert p_max_y <= int(round(218.0 * px_per_mm_pr))
+    assert dp_max_x <= int(round(148.0 * px_per_mm_pr))
+    assert dp_max_y <= int(round(160.0 * px_per_mm_pr))
+
+    # Preview & Settings UI expose and persist receipt_a5_on_a4
+    saved_prefs: dict[str, str] = {}
+    dlg = ReceiptPreviewDialog(inv, settings, on_preferences_changed=lambda u: saved_prefs.update(u))
+    try:
+        assert dlg.a5_on_a4_cb.isChecked() is True
+        assert dlg.a5_on_a4_cb.isEnabled() is True
+        dlg.a5_on_a4_cb.setChecked(False)
+        assert dlg.options.a5_on_a4 is False
+        dlg._persist_preferences()
+        assert saved_prefs["receipt_a5_on_a4"] == "0"
+        a4_idx = dlg.paper_combo.findData("A4")
+        dlg.paper_combo.setCurrentIndex(a4_idx)
+        assert dlg.a5_on_a4_cb.isEnabled() is False
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        app.processEvents()
+
+    monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: QMessageBox.StandardButton.Ok)
+    st = SettingsTab(db)
+    try:
+        assert st.a5_on_a4_cb.isChecked() is True
+        assert st.a5_on_a4_cb.isEnabled() is True
+        st.a5_on_a4_cb.setChecked(False)
+        st.save_settings()
+        assert db.get_setting("receipt_a5_on_a4") == "0"
+        st.paper_size_combo.setCurrentIndex(st.paper_size_combo.findData("A4"))
+        assert st.a5_on_a4_cb.isEnabled() is False
+    finally:
+        st.close()
+        st.deleteLater()
+        app.processEvents()
+
+    # Both receipt_default_printer and receipt_a5_on_a4 stay per-PC across cloud sync
+    assert "receipt_default_printer" not in SYNCABLE_SETTINGS_KEYS
+    assert "receipt_a5_on_a4" not in SYNCABLE_SETTINGS_KEYS
+
+    # If a DB backup from an Epson PC lists EPSON while this PC has Canon G670 as default,
+    # ReceiptPreviewDialog selects this PC's default printer rather than index 0 (Fax/XPS).
+    class _FakePrinterInfo:
+        def __init__(self, name: str) -> None:
+            self._name = name
+
+        def printerName(self) -> str:
+            return self._name
+
+    monkeypatch.setattr(
+        QPrinterInfo,
+        "availablePrinters",
+        staticmethod(lambda: [_FakePrinterInfo("Fax"), _FakePrinterInfo("Canon G670")]),
+    )
+    monkeypatch.setattr(QPrinterInfo, "defaultPrinterName", staticmethod(lambda: "Canon G670"))
+    other_pc_settings = dict(settings)
+    other_pc_settings["receipt_default_printer"] = "EPSON L3150 Series"
+    canon_dlg = ReceiptPreviewDialog(inv, other_pc_settings)
+    try:
+        assert canon_dlg.printer_combo.currentData() == "Canon G670"
+    finally:
+        canon_dlg.close()
+        canon_dlg.deleteLater()
+        app.processEvents()
+
+
+def test_dedicated_print_center_and_checkout_auto_print(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    db = DatabaseManager(tmp_path / "print_center.db")
+    db.add_part(
+        Part(
+            barcode="PC-101",
+            part_number="P-101",
+            name="Timing Belt Kit",
+            cost_price=600.0,
+            mrp=1100.0,
+            selling_price=950.0,
+            quantity=15,
+        )
+    )
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        lambda *args, **kwargs: QMessageBox.StandardButton.Ok,
+    )
+
+    win = MainWindow(db)
+    try:
+        assert win.page_count == 8
+        assert win.print_tab is not None
+        assert win.stack.indexOf(win.print_tab) == 4
+        assert len(win.print_tab._preview_images) == 1
+        assert "Sample Test Bill" in win.print_tab.preview_source_lbl.text()
+
+        # Configure per-PC print rules in Print Center: A5-on-A4, 2 copies, instant direct print
+        win.print_tab.a5_on_a4_cb.setChecked(True)
+        win.print_tab.copies_spin.setValue(2)
+        direct_idx = win.print_tab.checkout_mode_combo.findData("direct")
+        assert direct_idx >= 0
+        win.print_tab.checkout_mode_combo.setCurrentIndex(direct_idx)
+        win.print_tab.save_settings()
+
+        assert db.get_setting("receipt_auto_print_mode") == "direct"
+        assert db.get_setting("receipt_default_copies") == "2"
+        assert db.get_setting("receipt_a5_on_a4") == "1"
+
+        # Checkout in BillingTab triggers direct_print_invoice automatically without preview modal
+        printed_calls: list[tuple[str, int]] = []
+        monkeypatch.setattr(
+            "app.ui.billing_tab.direct_print_invoice",
+            lambda inv, cfg, **kw: (
+                printed_calls.append((inv.invoice_number, int(kw.get("copies") or 1))),
+                ("Canon G670", 1),
+            )[1],
+        )
+        assert win.billing_tab.add_barcode_to_cart("PC-101") is True
+        win.billing_tab._checkout()
+        assert len(printed_calls) == 1
+        created_inv_no, used_copies = printed_calls[0]
+        assert used_copies == 2
+
+        # Billing checkout automatically updated Print Center's Quick Reprint table
+        assert win.print_tab.inv_table.rowCount() == 1
+        assert win.print_tab.inv_table.item(0, 0).text() == created_inv_no
+
+        # Selecting the invoice switches Live Preview from Sample Test Bill to the real bill
+        win.print_tab.inv_table.selectRow(0)
+        assert created_inv_no in win.print_tab.preview_source_lbl.text()
+        assert win.print_tab.reset_sample_btn.isHidden() is False
+
+        # Clicking Test Print uses direct_print_invoice with the sample bill
+        pt_calls: list[tuple[str, int]] = []
+        monkeypatch.setattr(
+            "app.ui.print_tab.direct_print_invoice",
+            lambda inv, cfg, **kw: (
+                pt_calls.append((inv.invoice_number, int(kw.get("copies") or 1))),
+                ("EPSON L3150 Series", 1),
+            )[1],
+        )
+        win.print_tab._on_test_print()
+        assert pt_calls == [("TEST-0001", 2)]
+
+        win.print_tab._on_direct_print_selected()
+        assert pt_calls[-1] == (created_inv_no, 2)
+
+        # Verify real error when no Windows printer is present
+        monkeypatch.setattr(QPrinterInfo, "availablePrinters", staticmethod(lambda: []))
+        sample = create_sample_test_invoice(db.get_settings())
+        with pytest.raises(RuntimeError, match="No Windows printer"):
+            direct_print_invoice(sample, db.get_settings())
+
+        # Mode "none" saves sale without opening preview or calling direct print
+        db.update_settings({"receipt_auto_print_mode": "none"})
+        assert win.billing_tab.add_barcode_to_cart("PC-101") is True
+        win.billing_tab._checkout()
+        assert len(printed_calls) == 1
+        assert win.print_tab.inv_table.rowCount() == 2
+    finally:
+        win.close()
+        win.deleteLater()
+        app.processEvents()
