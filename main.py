@@ -37,7 +37,12 @@ def main() -> int:
     db = DatabaseManager()
     window = MainWindow(db)
     window.show()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        window.close()
+        window.deleteLater()
+        app.processEvents()
 
 
 if __name__ == "__main__":
